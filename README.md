@@ -149,8 +149,14 @@ Findings (Dec 2026, 15 USDC perpetuals, 90 days of 1m data):
 | Current: min_conf 0.6, exits only by stop/trailing | +4.4%, max DD 12.9%, 31 trades | +5.7%, max DD 6.7%, 16 trades |
 
 The AI model showed no out-of-sample edge (53% hit rate, -0.9 bps per signal vs 14 bps
-round-trip cost), so `ai.enabled` is false. 31 trades is a small sample: treat the result as
-"stops bleeding", not as proven profit.
+round-trip cost), so `ai.enabled` is false.
+
+**One-year check (2025-12-28 .. 2026-12-27, `download_history.py --days 365`):** the current
+config loses over the full year: -13.4%, with the -18% circuit breaker tripped in Q1. Without
+the breaker it ends at -14.2% with a 40.8% max drawdown (143 trades, PF 0.87). By quarter:
+-13.4%, -14.5%, +17.3%, +10.3%. The 90-day result was a favorable period. Every min_confidence
+level from 0.43 to 0.7, with or without flip, loses over the year (PF 0.46-0.97).
+Conclusion: 1m technical votes have no edge here; a different kind of strategy is needed.
 
 ---
 

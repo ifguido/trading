@@ -5,6 +5,7 @@ Es incremental: si el archivo existe, solo baja lo que falta.
 
 Uso:
     python scripts/download_history.py --days 90
+    python scripts/download_history.py --days 365     # completa hacia atras lo que falta
     python scripts/download_history.py --days 30 --symbols BTC/USDC ETH/USDC --market spot
 """
 
@@ -43,20 +44,28 @@ async def _download_symbol(exchange, symbol: str, market: str, timeframe: str, d
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = load_history(symbol, market, timeframe)
     start = int((time.time() - days * 86400) * 1000)
-    since = start
-    if not existing.empty and int(existing["timestamp"].min()) <= start + 60_000:
-        since = int(existing["timestamp"].max()) + 1
     now_ms = int(time.time() * 1000)
     ex_sym = exchange_symbol(symbol, market)
     rows: list[list] = []
-    while since < now_ms - 60_000:
-        batch = await exchange.fetch_ohlcv(ex_sym, timeframe, since=since, limit=_BATCH)
-        if not batch:
-            break
-        rows.extend(batch)
-        since = batch[-1][0] + 1
-        if len(batch) < 2:
-            break
+
+    async def fetch_range(since: int, until: int) -> None:
+        while since < until:
+            batch = await exchange.fetch_ohlcv(ex_sym, timeframe, since=since, limit=_BATCH)
+            if not batch:
+                break
+            rows.extend(c for c in batch if c[0] < until)
+            if batch[-1][0] >= until or len(batch) < 2:
+                break
+            since = batch[-1][0] + 1
+
+    if existing.empty:
+        await fetch_range(start, now_ms - 60_000)
+    else:
+        first = int(existing["timestamp"].min())
+        if first > start + 60_000:
+            # Completar hacia atras lo que falta (si el par existia en esa fecha)
+            await fetch_range(start, first)
+        await fetch_range(int(existing["timestamp"].max()) + 1, now_ms - 60_000)
     new = pd.DataFrame(rows, columns=COLUMNS)
     df = pd.concat([existing, new], ignore_index=True) if not existing.empty else new
     df = df.drop_duplicates("timestamp").sort_values("timestamp")
