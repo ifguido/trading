@@ -1,20 +1,30 @@
 """Puerta central de riesgo.
 
-Se suscribe a SignalEvents en el EventBus. Para cada senal, el gestor:
-1. Valida contra todas las reglas de riesgo.
-2. Si se aprueba, calcula el tamano via PositionSizer y publica un OrderEvent.
-3. Si se rechaza, registra la razon en el log (sin excepcion, simplemente descarta la senal).
+Se suscribe a SignalEvents. Para cada senal:
+1. Valida contra las reglas de riesgo.
+2. Si se aprueba, dimensiona la orden y publica un OrderEvent.
+3. Si se rechaza, lo registra en el log y descarta la senal.
+
+Ademas garantiza que los cierres se completen: un cierre pedido queda
+"pendiente" y se reintenta con espera creciente hasta que el portfolio confirme
+que la posicion ya no existe. Antes, si la venta fallaba una vez, el bot se
+olvidaba y la posicion quedaba abierta sin proteccion.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from src.core.config_loader import RiskConfig
 from src.core.event_bus import EventBus
 from src.core.events import (
+    FillEvent,
     OrderEvent,
+    OrderFailedEvent,
     OrderType,
     Side,
     SignalDirection,
@@ -27,25 +37,41 @@ from .position_sizer import PositionSizer
 
 logger = logging.getLogger(__name__)
 
+# Espera entre reintentos de cierre (segundos): 15, 30, 60, 120, 120, ...
+_CLOSE_RETRY_DELAYS = (15, 30, 60, 120)
+_RETRY_LOOP_INTERVAL = 5.0
+# Una entrada enviada y todavia sin fill/fallo cuenta como posicion durante este tiempo
+_INFLIGHT_TTL = 60.0
+
+
+@dataclass
+class PendingClose:
+    """Cierre pedido que todavia no se confirmo."""
+    symbol: str
+    reason: str
+    attempts: int = 0
+    first_requested: float = field(default_factory=time.time)
+    next_try: float = 0.0
+    last_error: str = ""
+
 
 class RiskManager:
     """Evalua cada senal contra las reglas de riesgo antes de convertirla en orden.
 
-    Actua como el filtro final entre las estrategias de trading y la ejecucion,
-    asegurando que ninguna operacion viole los limites de riesgo configurados.
-
     Parametros
     ----------
     event_bus : EventBus
-        Bus de eventos para suscripcion y publicacion.
     config : RiskConfig
-        Configuracion de riesgo con limites y reglas.
     portfolio : PortfolioTracker
-        Rastreador de portafolio para consultar posiciones y capital.
     sizer : PositionSizer
-        Motor de dimensionamiento de posiciones.
     circuit_breaker : CircuitBreaker
-        Interruptor de circuito para verificar si el trading esta detenido.
+    allow_short : bool
+        Si True (futuros), las senales SHORT abren posiciones cortas. Si False
+        (spot), una senal SHORT solo cierra un long existente.
+    leverage : int
+        Apalancamiento (futuros). Escala el tope de nocional por posicion.
+    tradeable : set[str] | None
+        Simbolos operables. None = todos.
     """
 
     def __init__(
@@ -55,224 +81,281 @@ class RiskManager:
         portfolio: PortfolioTracker,
         sizer: PositionSizer,
         circuit_breaker: CircuitBreaker,
+        *,
+        allow_short: bool = False,
+        leverage: int = 1,
+        tradeable: set[str] | None = None,
     ) -> None:
-        self._bus = event_bus  # Bus de eventos para comunicacion
-        self._cfg = config  # Configuracion de reglas de riesgo
-        self._portfolio = portfolio  # Rastreador de portafolio
-        self._sizer = sizer  # Calculador de tamano de posicion
-        self._cb = circuit_breaker  # Interruptor de circuito
+        self._bus = event_bus
+        self._cfg = config
+        self._portfolio = portfolio
+        self._sizer = sizer
+        self._cb = circuit_breaker
+        self._allow_short = allow_short
+        self._leverage = max(int(leverage), 1)
+        self.tradeable = tradeable
 
-        # Suscribirse a las senales de las estrategias
+        self._pending: dict[str, PendingClose] = {}
+        self._retry_task: asyncio.Task | None = None
+        # Entradas enviadas al exchange sin confirmar: symbol -> (nocional, timestamp)
+        self._inflight: dict[str, tuple[Decimal, float]] = {}
+
         self._bus.subscribe(SignalEvent, self._on_signal, name="RiskManager.signal")
+        self._bus.subscribe(OrderFailedEvent, self._on_order_failed, name="RiskManager.order_failed")
+        self._bus.subscribe(FillEvent, self._on_fill, name="RiskManager.fill")
 
-    # -- Manejador de Eventos -----------------------------------------------
+    # -- Ciclo de vida (loop de reintentos) -----------------------------------
+
+    async def start(self) -> None:
+        if self._retry_task is None:
+            self._retry_task = asyncio.create_task(self._retry_loop(), name="risk-close-retry")
+
+    async def stop(self) -> None:
+        if self._retry_task is not None:
+            self._retry_task.cancel()
+            try:
+                await self._retry_task
+            except asyncio.CancelledError:
+                pass
+            self._retry_task = None
+
+    @property
+    def pending_closes(self) -> dict[str, PendingClose]:
+        return dict(self._pending)
+
+    def clear_pending(self, symbol: str) -> None:
+        """La posicion ya no existe (lo informa el reconciliador)."""
+        self._pending.pop(symbol, None)
+
+    # -- Manejador de senales -------------------------------------------------
 
     async def _on_signal(self, event: SignalEvent) -> None:
-        """Filtra un SignalEvent a traves de todas las verificaciones de riesgo.
-
-        Procesa la senal segun su direccion: HOLD se ignora, CLOSE genera
-        una orden de cierre, y LONG/SHORT pasan por validacion y dimensionamiento.
-
-        Parametros
-        ----------
-        event : SignalEvent
-            Senal generada por una estrategia de trading.
-        """
         symbol = event.symbol
         direction = event.direction
 
-        # Las senales HOLD (mantener) se ignoran, no requieren accion
         if direction == SignalDirection.HOLD:
             return
 
-        # Las senales CLOSE (cerrar) se procesan directamente sin dimensionamiento
         if direction == SignalDirection.CLOSE:
-            await self._handle_close(event)
+            await self.request_close(symbol, reason=event.strategy_name or "close")
             return
 
-        # -- Verificaciones de riesgo pre-operacion -------------------------
-        rejection = self._validate(event)
+        want_side = Side.BUY if direction == SignalDirection.LONG else Side.SELL
+        position = self._portfolio.get_position(symbol)
+
+        if direction == SignalDirection.SHORT and not self._allow_short:
+            # Spot: bajista = salir del long si hay uno. No se puede shortear.
+            if position is not None and position.side == Side.BUY:
+                await self.request_close(symbol, reason=event.strategy_name or "bearish")
+            else:
+                logger.info("Signal SHORT for %s ignored: shorts disabled (spot)", symbol)
+            return
+
+        if self.tradeable is not None and symbol not in self.tradeable:
+            logger.warning("Signal REJECTED for %s: symbol not tradeable", symbol)
+            return
+
+        if position is not None and position.side == want_side:
+            logger.info("Signal %s for %s ignored: already in that position", direction.value, symbol)
+            return
+
+        if symbol in self._pending:
+            logger.warning("Signal REJECTED for %s: a close is still pending", symbol)
+            return
+
+        if symbol in self._active_inflight():
+            logger.info("Signal for %s ignored: an entry order is already in flight", symbol)
+            return
+
+        # Posicion en la direccion contraria: dar vuelta (flip) o mantener.
+        if position is not None and position.side != want_side and not self._cfg.flip_on_opposite:
+            logger.info("Signal %s for %s ignored: %s position open, exits via stop/trailing",
+                        direction.value, symbol, position.side.value)
+            return
+        if position is not None and position.side != want_side:
+            logger.info("Flipping %s: closing %s before opening %s",
+                        symbol, position.side.value, want_side.value)
+            await self.request_close(symbol, reason=f"flip:{event.strategy_name}")
+            if self._portfolio.has_position(symbol):
+                logger.warning("Flip of %s aborted: close not confirmed (will retry close)", symbol)
+                return
+
+        rejection = self._validate(event, want_side)
         if rejection is not None:
-            logger.warning(
-                "Signal REJECTED for %s (%s): %s",
-                symbol, direction.value, rejection,
-            )
+            logger.warning("Signal REJECTED for %s (%s): %s", symbol, direction.value, rejection)
             return
 
-        # -- Dimensionar la orden -------------------------------------------
-        equity = self._portfolio.get_total_equity()  # Capital total actual
-        entry_price = self._estimate_entry_price(event)  # Precio estimado de entrada
-        stop_distance = self._stop_distance(event, entry_price)  # Distancia al stop-loss
-
-        # Verificar que la distancia al stop sea valida
+        equity = self._portfolio.get_total_equity()
+        entry_price = self._estimate_entry_price(event)
+        stop_distance = self._stop_distance(event, entry_price)
         if stop_distance <= Decimal(0):
-            logger.warning(
-                "Signal REJECTED for %s: could not compute valid stop distance",
-                symbol,
-            )
+            logger.warning("Signal REJECTED for %s: could not compute valid stop distance", symbol)
             return
 
-        # Calcular la cantidad usando el motor de dimensionamiento
+        risk_per_trade = self._cfg.risk_per_trade_pct or self._cfg.max_daily_loss_pct
         qty = self._sizer.calculate(
             equity=equity,
-            risk_per_trade=self._cfg.max_daily_loss_pct,  # Presupuesto de riesgo por operacion
+            risk_per_trade=risk_per_trade,
             entry_price=entry_price,
             stop_distance=stop_distance,
             symbol=symbol,
+            leverage=self._leverage,
         )
-
-        # Rechazar si la cantidad calculada es cero o negativa
         if qty <= Decimal(0):
             logger.warning("Signal REJECTED for %s: calculated qty is zero", symbol)
             return
 
-        # -- Construir y publicar el OrderEvent -----------------------------
-        # En spot solo se permite LONG (comprar). SHORT no es posible.
-        if direction == SignalDirection.SHORT:
-            logger.warning("Signal REJECTED for %s: SHORT not allowed in spot mode", symbol)
-            return
-
-        side = Side.BUY
         order = OrderEvent(
             symbol=symbol,
-            side=side,
+            side=want_side,
             order_type=OrderType.MARKET,
             quantity=qty,
             stop_loss=event.stop_loss,
             take_profit=event.take_profit,
             strategy_name=event.strategy_name,
         )
-
         logger.info(
-            "Signal APPROVED for %s: side=%s qty=%s stop=%s tp=%s",
-            symbol, side.value, qty, event.stop_loss, event.take_profit,
+            "Signal APPROVED for %s: side=%s qty=%s notional~%s stop=%s",
+            symbol, want_side.value, qty, (qty * entry_price).quantize(Decimal("0.01")),
+            event.stop_loss,
         )
+        # Reservar el lugar antes de publicar: el exchange tarda y llegan otras senales
+        self._inflight[symbol] = (qty * entry_price, time.time())
         await self._bus.publish(order)
 
-    # -- Validacion ---------------------------------------------------------
+    # -- Cierres garantizados -------------------------------------------------
 
-    def _validate(self, event: SignalEvent) -> str | None:
-        """Ejecuta todas las verificaciones de riesgo pre-operacion.
+    async def request_close(self, symbol: str, reason: str) -> None:
+        """Pide cerrar la posicion y la marca como pendiente hasta confirmarse."""
+        position = self._portfolio.get_position(symbol)
+        if position is None or position.qty <= 0:
+            self._pending.pop(symbol, None)
+            logger.debug("CLOSE for %s but no open position", symbol)
+            return
 
-        Verifica en orden: interruptor de circuito, stop-loss obligatorio,
-        posiciones concurrentes maximas y limite de exposicion total.
+        pending = self._pending.get(symbol)
+        if pending is None:
+            pending = PendingClose(symbol=symbol, reason=reason)
+            self._pending[symbol] = pending
+        pending.attempts += 1
+        delay = _CLOSE_RETRY_DELAYS[min(pending.attempts - 1, len(_CLOSE_RETRY_DELAYS) - 1)]
+        pending.next_try = time.time() + delay
 
-        Parametros
-        ----------
-        event : SignalEvent
-            Senal a validar contra las reglas de riesgo.
+        close_side = Side.SELL if position.side == Side.BUY else Side.BUY
+        logger.info("CLOSE order for %s (%s, attempt %d): side=%s qty=%s",
+                    symbol, reason, pending.attempts, close_side.value, position.qty)
+        await self._bus.publish(OrderEvent(
+            symbol=symbol,
+            side=close_side,
+            order_type=OrderType.MARKET,
+            quantity=position.qty,
+            strategy_name=reason,
+            reduce_only=True,
+        ))
+        if not self._portfolio.has_position(symbol):
+            self._pending.pop(symbol, None)
 
-        Retorna
-        -------
-        str | None
-            Razon de rechazo como cadena de texto, o None si se aprueba.
-        """
-        # 1. Verificar interruptor de circuito
+    def _active_inflight(self) -> dict[str, tuple[Decimal, float]]:
+        """Entradas en camino que todavia no vencieron (las vencidas se descartan)."""
+        now = time.time()
+        for symbol, (_, ts) in list(self._inflight.items()):
+            if now - ts > _INFLIGHT_TTL:
+                self._inflight.pop(symbol, None)
+        return self._inflight
+
+    async def _on_fill(self, event: FillEvent) -> None:
+        self._inflight.pop(event.symbol, None)
+
+    async def _on_order_failed(self, event: OrderFailedEvent) -> None:
+        if not event.reduce_only:
+            self._inflight.pop(event.symbol, None)
+        pending = self._pending.get(event.symbol)
+        if event.reduce_only and pending is not None:
+            pending.last_error = event.reason
+            logger.error(
+                "Close of %s failed (attempt %d): %s — retrying in %ds",
+                event.symbol, pending.attempts, event.reason,
+                max(int(pending.next_try - time.time()), 0),
+            )
+
+    async def retry_due_closes(self) -> None:
+        """Reintenta los cierres pendientes cuyo tiempo de espera ya paso."""
+        now = time.time()
+        for symbol, pending in list(self._pending.items()):
+            if not self._portfolio.has_position(symbol):
+                self._pending.pop(symbol, None)
+                continue
+            if now >= pending.next_try:
+                await self.request_close(symbol, reason=pending.reason)
+
+    async def _retry_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(_RETRY_LOOP_INTERVAL)
+                await self.retry_due_closes()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Error in close retry loop")
+
+    # -- Validacion -----------------------------------------------------------
+
+    def _validate(self, event: SignalEvent, side: Side) -> str | None:
         if self._cb.is_tripped:
-            return "circuit breaker is tripped"
+            return f"circuit breaker is tripped ({self._cb.trip_reason})"
 
-        # 2. Stop-loss obligatorio: rechazar si no se proporciona y es requerido
         if self._cfg.mandatory_stop_loss and event.stop_loss is None:
             return "stop-loss is mandatory but not provided"
 
-        # 3. Limite de posiciones concurrentes: rechazar si ya se alcanzo el maximo
+        if event.stop_loss is not None and "entry_price" in event.metadata:
+            entry = Decimal(str(event.metadata["entry_price"]))
+            if side == Side.BUY and event.stop_loss >= entry:
+                return "stop-loss must be below entry for a long"
+            if side == Side.SELL and event.stop_loss <= entry:
+                return "stop-loss must be above entry for a short"
+
+        inflight = {
+            s: v for s, v in self._active_inflight().items()
+            if s != event.symbol and not self._portfolio.has_position(s)
+        }
+        occupied = self._portfolio.open_position_count + len(inflight)
         if (
             not self._portfolio.has_position(event.symbol)
-            and self._portfolio.open_position_count >= self._cfg.max_concurrent_positions
+            and occupied >= self._cfg.max_concurrent_positions
         ):
             return (
                 f"max concurrent positions reached "
-                f"({self._portfolio.open_position_count}/{self._cfg.max_concurrent_positions})"
+                f"({occupied}/{self._cfg.max_concurrent_positions}, {len(inflight)} in flight)"
             )
 
-        # 4. Limite de exposicion total: rechazar si la exposicion supera el maximo permitido
         equity = self._portfolio.get_total_equity()
         if equity > Decimal(0):
-            exposure_ratio = self._portfolio.get_total_exposure() / equity
+            exposure = self._portfolio.get_total_exposure() + sum(
+                (n for n, _ in inflight.values()), Decimal(0)
+            )
+            exposure_ratio = exposure / equity
             if exposure_ratio >= self._cfg.max_total_exposure_pct:
                 return (
                     f"total exposure {exposure_ratio:.2%} exceeds limit "
                     f"{self._cfg.max_total_exposure_pct:.2%}"
                 )
+        elif equity <= Decimal(0):
+            return "equity is zero"
 
-        return None  # Todas las verificaciones pasaron: senal aprobada
+        return None
 
-    # -- Metodos Auxiliares -------------------------------------------------
-
-    async def _handle_close(self, event: SignalEvent) -> None:
-        """Publica un OrderEvent de cierre para una posicion existente.
-
-        Determina el lado opuesto de la posicion actual y genera una orden
-        de mercado para cerrar toda la posicion.
-
-        Parametros
-        ----------
-        event : SignalEvent
-            Senal de cierre con el simbolo de la posicion a cerrar.
-        """
-        position = self._portfolio.get_position(event.symbol)
-        if position is None:
-            logger.debug("CLOSE signal for %s but no open position", event.symbol)
-            return
-
-        # Determinar el lado opuesto para cerrar la posicion
-        close_side = Side.SELL if position.side == Side.BUY else Side.BUY
-        order = OrderEvent(
-            symbol=event.symbol,
-            side=close_side,
-            order_type=OrderType.MARKET,
-            quantity=position.qty,
-            strategy_name=event.strategy_name,
-        )
-        logger.info(
-            "CLOSE order for %s: side=%s qty=%s",
-            event.symbol, close_side.value, position.qty,
-        )
-        await self._bus.publish(order)
+    # -- Auxiliares -----------------------------------------------------------
 
     @staticmethod
     def _estimate_entry_price(event: SignalEvent) -> Decimal:
-        """Deriva un precio de entrada aproximado desde los metadatos de la senal.
-
-        Las estrategias deben incluir ``entry_price`` en los metadatos; de lo
-        contrario, se usa el stop_loss como respaldo, o cero si no hay datos.
-
-        Parametros
-        ----------
-        event : SignalEvent
-            Senal con metadatos que pueden contener el precio de entrada.
-
-        Retorna
-        -------
-        Decimal
-            Precio de entrada estimado.
-        """
-        # Prioridad 1: precio de entrada explicito en los metadatos
         if "entry_price" in event.metadata:
             return Decimal(str(event.metadata["entry_price"]))
-        # Prioridad 2: si solo hay stop_loss disponible, asumir entrada cercana al stop
         if event.stop_loss is not None:
             return event.stop_loss
-        # Sin datos disponibles: retornar cero (la orden sera rechazada por el sizer)
         return Decimal(0)
 
     @staticmethod
     def _stop_distance(event: SignalEvent, entry_price: Decimal) -> Decimal:
-        """Calcula la distancia absoluta en precio desde la entrada hasta el stop-loss.
-
-        Parametros
-        ----------
-        event : SignalEvent
-            Senal que contiene el nivel de stop-loss.
-        entry_price : Decimal
-            Precio de entrada estimado.
-
-        Retorna
-        -------
-        Decimal
-            Distancia absoluta al stop-loss. Retorna 0 si no se puede calcular.
-        """
-        # Sin stop-loss o sin precio de entrada valido, no se puede calcular la distancia
         if event.stop_loss is None or entry_price <= Decimal(0):
             return Decimal(0)
         return abs(entry_price - event.stop_loss)

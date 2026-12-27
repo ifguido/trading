@@ -187,6 +187,28 @@ class PortfolioTracker:
 
         return pnl
 
+    # -- Sincronizacion con el exchange (la usa el Reconciler) ---------------
+
+    def set_position(
+        self, symbol: str, side: Side, qty: Decimal, entry_price: Decimal,
+        current_price: Decimal | None = None,
+    ) -> Position:
+        """Reemplaza la posicion del simbolo por la que informa el exchange.
+
+        No genera P&L realizado: es una correccion de estado (posicion abierta
+        por fuera del bot, cantidad distinta por comisiones, etc.).
+        """
+        price = current_price if current_price and current_price > 0 else entry_price
+        position = Position(symbol=symbol, side=side, qty=qty, entry_price=entry_price)
+        position.mark_to_market(price)
+        self._positions[symbol] = position
+        return position
+
+    def sync_equity(self, exchange_equity: Decimal) -> None:
+        """Ajusta la base para que el equity total coincida con el del exchange."""
+        unrealized = sum((p.unrealized_pnl for p in self._positions.values()), Decimal(0))
+        self._initial_equity = exchange_equity - self._realized_pnl - unrealized
+
     def update_prices(self, symbol: str, price: Decimal) -> None:
         """Actualiza la valoracion a mercado (mark-to-market) de una posicion individual.
 
@@ -309,6 +331,12 @@ class PortfolioTracker:
         side = event.side
         qty = event.quantity
         price = event.price
+
+        # Comision cobrada en la moneda de cotizacion (futuros, paper): baja el P&L realizado.
+        # En spot la comision de compra viene en la moneda base y ya se descuenta de la cantidad.
+        quote = symbol.split("/")[-1].split(":")[0]
+        if event.fee and event.fee_currency == quote:
+            self._realized_pnl -= Decimal(str(event.fee))
 
         # Verificar si la venta cierra una posicion larga existente
         if side == Side.SELL and self.has_position(symbol):

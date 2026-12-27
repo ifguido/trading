@@ -27,6 +27,7 @@ import importlib
 import logging
 import signal
 import sys
+from decimal import Decimal
 from typing import Any
 
 from .config_loader import AppConfig, load_config
@@ -86,6 +87,11 @@ class Engine:
         self._telegram_notifier: Any = None   # Notificador de alertas por Telegram
         self._health_check: Any = None        # Monitor de salud del sistema
         self._repository: Any = None          # Repositorio de persistencia (DB)
+        self._trailing_stop: Any = None       # Trailing stops de las posiciones abiertas
+        self._reconciler: Any = None          # Sincroniza posiciones/equity con el exchange (live)
+        self._monitor: Any = None             # Errores y alertas para el dashboard
+        self._sentiment_feed: Any = None      # Funding rates + ballenas
+        self._auto_tuner: Any = None          # Ajuste automatico de parametros
 
     async def start(self) -> None:
         """Inicializa y arranca todos los componentes en orden de dependencias.
@@ -121,6 +127,13 @@ class Engine:
             await self._init_ai()           # 7. Modelo AI y features
             await self._init_strategies()   # 8. Estrategias de trading
             await self._init_monitoring()   # 9. Monitoreo y notificaciones
+
+            # Alinear el estado con el exchange ANTES de operar: adopta posiciones
+            # existentes, les pone stop-loss (futuros) y toma el equity real.
+            if self._reconciler is not None:
+                await self._reconciler.reconcile_once()
+                await self._reconciler.start()
+            await self._risk_manager.start()
 
             logger.info("All components initialized. Starting live feeds...")
 
@@ -172,6 +185,18 @@ class Engine:
                 await self._ohlcv_aggregator.stop()
             except Exception:
                 logger.exception("Error stopping OHLCV aggregator")
+
+        for name, component in (
+            ("reconciler", self._reconciler),
+            ("risk manager", self._risk_manager),
+            ("auto tuner", self._auto_tuner),
+            ("sentiment feed", self._sentiment_feed),
+        ):
+            if component is not None and hasattr(component, "stop"):
+                try:
+                    await component.stop()
+                except Exception:
+                    logger.exception("Error stopping %s", name)
 
         # Paso 2: Detener estrategias (dejar de generar senales)
         if self._strategy_manager:
@@ -240,6 +265,29 @@ class Engine:
         logger.info("Shutdown signal received")
         self._shutdown_event.set()
 
+    def status(self) -> dict[str, Any]:
+        """Estado operativo para el dashboard (sin datos sensibles)."""
+        trading = self.config.trading
+        status: dict[str, Any] = {
+            "mode": self.config.exchange.mode,
+            "market": trading.market,
+            "leverage": trading.leverage,
+            "allow_short": trading.allow_short,
+            "pairs": [p.symbol for p in self.config.pairs],
+        }
+        if self._circuit_breaker is not None:
+            status["circuit_breaker"] = self._circuit_breaker.snapshot
+        if self._risk_manager is not None:
+            status["pending_closes"] = {
+                s: {"attempts": p.attempts, "last_error": p.last_error[:200], "reason": p.reason}
+                for s, p in self._risk_manager.pending_closes.items()
+            }
+        if self._reconciler is not None:
+            status["reconciler"] = self._reconciler.snapshot
+        if self._monitor is not None:
+            status.update(self._monitor.snapshot())
+        return status
+
     # ── Inicializacion de Componentes ──────────────────────────────
 
     async def _init_logging(self) -> None:
@@ -289,33 +337,55 @@ class Engine:
         """
         # En modo paper no necesitamos conexion real al exchange
         if self.config.exchange.mode == "paper":
-            logger.info("Exchange in PAPER mode — skipping real exchange connection")
+            logger.info("Exchange in PAPER mode (market=%s) — no real orders", self.config.trading.market)
             self._exchange = None
+            if self.config.trading.is_futures:
+                from .markets import make_exchange
+
+                public = make_exchange(self.config.exchange, "futures", authenticated=False)
+                try:
+                    await public.load_markets()
+                    self._filter_pairs(public.markets)
+                except ConfigError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Could not load futures markets to filter pairs: %s", exc)
+                finally:
+                    await public.close()
             return
 
         import ccxt.async_support as ccxt
 
-        # Buscar la clase del exchange en ccxt por nombre
-        exchange_cls = getattr(ccxt, self.config.exchange.name, None)
-        if exchange_cls is None:
+        if getattr(ccxt, self.config.exchange.name, None) is None:
             raise ConfigError(f"Unknown exchange: {self.config.exchange.name}")
 
-        # Crear instancia del exchange con credenciales y opciones
-        self._exchange = exchange_cls({
-            "apiKey": self.config.exchange.api_key,
-            "secret": self.config.exchange.api_secret,
-            "enableRateLimit": self.config.exchange.rate_limit,
-            "options": self.config.exchange.options,
-        })
+        from .markets import make_exchange
 
-        # Activar modo sandbox si esta configurado
-        if self.config.exchange.sandbox:
-            self._exchange.set_sandbox_mode(True)
-            logger.info("Exchange in SANDBOX mode")
-
-        # Validar conectividad cargando la lista de mercados
+        # Cliente configurado para el mercado (spot o futuros USDC-M)
+        self._exchange = make_exchange(self.config.exchange, self.config.trading.market)
         await self._exchange.load_markets()
-        logger.info("Exchange connected: %s (%d markets)", self.config.exchange.name, len(self._exchange.markets))
+        logger.info(
+            "Exchange connected: %s market=%s (%d markets)",
+            self.config.exchange.name, self.config.trading.market, len(self._exchange.markets),
+        )
+        self._filter_pairs(self._exchange.markets)
+
+    def _filter_pairs(self, markets: dict) -> None:
+        """Descarta los pares que no existen en el mercado elegido (ej. sin perpetuo USDC)."""
+        from .markets import exchange_symbol
+
+        market = self.config.trading.market
+        kept, dropped = [], []
+        for pair in self.config.pairs:
+            (kept if exchange_symbol(pair.symbol, market) in markets else dropped).append(pair)
+        if dropped:
+            logger.warning(
+                "Pairs without a %s market (not traded): %s",
+                market, ", ".join(p.symbol for p in dropped),
+            )
+        if not kept:
+            raise ConfigError(f"None of the configured pairs exists on {market}")
+        self.config.pairs = kept
 
     async def _init_data(self) -> None:
         """Inicializa los componentes de datos de mercado.
@@ -336,6 +406,7 @@ class Engine:
             event_bus=self.event_bus,
             exchange_config=self.config.exchange,
             pairs=self.config.pairs,
+            market=self.config.trading.market,
         )
 
         # Recopilar todos los timeframes unicos y simbolos de los pares configurados
@@ -386,114 +457,112 @@ class Engine:
         from src.risk.risk_manager import RiskManager
         from decimal import Decimal
 
-        # Determinar la moneda quote a partir de los pares configurados
-        quote_currency = "USDC"
-        if self.config.pairs:
-            parts = self.config.pairs[0].symbol.split("/")
-            if len(parts) == 2:
-                quote_currency = parts[1]
+        from src.monitoring.trading_monitor import TradingMonitor
+        from src.risk.trailing_stop import TrailingStopManager
+        from src.core.events import FillEvent
+        from .markets import quote_currency
 
-        # Obtener equity inicial del balance del exchange
-        balance: dict = {}
+        trading = self.config.trading
+        quote = quote_currency(self.config.pairs[0].symbol) if self.config.pairs else "USDC"
+        self._quote = quote
+
+        # El monitor se crea primero para capturar todos los errores desde el arranque.
+        self._monitor = TradingMonitor(self.event_bus)
+
+        # Equity inicial: el valor real de la cuenta (el reconciliador lo mantiene al dia).
         if self._exchange is not None:
-            balance = await self._exchange.fetch_balance()
-            logger.info("Exchange balance for %s: %s", quote_currency, balance.get(quote_currency))
-            quote_balance = balance.get(quote_currency, {}).get("total", 0)
-            # Convertir a Decimal para precision; usar 1000 como minimo de seguridad
-            initial_equity = Decimal(str(quote_balance)) if quote_balance else Decimal("1000")
-        else:
-            # Modo paper: usar equity inicial por defecto para simulacion
-            initial_equity = Decimal("10000")
-            logger.info("Paper mode: using default initial equity of %s %s", initial_equity, quote_currency)
-
-        # Rastreador del portafolio: mantiene equity actual, posiciones, PnL
-        self._portfolio_tracker = PortfolioTracker(
-            event_bus=self.event_bus,
-            initial_equity=initial_equity,
-        )
-
-        # Reconciliar posiciones abiertas: si hay base currencies en Binance,
-        # agregarlas como posiciones al portfolio tracker para que el equity sea correcto.
-        if self._exchange is not None and balance:
-            from src.core.events import Side
-            for pair in self.config.pairs:
-                parts = pair.symbol.split("/")
-                if len(parts) != 2:
-                    continue
-                base = parts[0]
-                base_total = (balance.get(base) or {}).get("total") or 0
-                base_qty = Decimal(str(base_total))
-                if base_qty < Decimal("0.00001"):
-                    continue
-                try:
-                    ticker = await self._exchange.fetch_ticker(pair.symbol)
-                    price = Decimal(str(ticker["last"]))
-                except Exception:
-                    logger.warning("Reconciliation: could not fetch ticker for %s", pair.symbol)
-                    continue
-                position_value = base_qty * price
-                self._portfolio_tracker.add_position(pair.symbol, Side.BUY, base_qty, price)
-                # Sumar el valor de la posicion al equity inicial para que el total sea correcto
-                self._portfolio_tracker._initial_equity += position_value
-                # Registrar en trailing stop para proteger la posicion existente
-                logger.info(
-                    "Reconciled open position: %s qty=%s @ %s = %s %s",
-                    pair.symbol, base_qty, price, position_value, quote_currency,
+            initial_equity = await self._fetch_account_equity(quote)
+            if initial_equity <= 0:
+                raise ConfigError(
+                    f"La cuenta {trading.market} no tiene saldo en {quote}. "
+                    + ("Transferi USDC a la billetera de Futuros USDⓈ-M." if trading.is_futures else "")
                 )
+        else:
+            initial_equity = Decimal(str(trading.paper_equity))
+            logger.info("Paper mode: simulated equity of %s %s", initial_equity, quote)
 
-        # Calculador de tamano de posicion basado en porcentaje del portafolio
-        position_overrides: dict[str, Decimal] = {}
-        for pair in self.config.pairs:
-            if pair.max_position_pct is not None:
-                position_overrides[pair.symbol] = pair.max_position_pct
+        self._portfolio_tracker = PortfolioTracker(event_bus=self.event_bus, initial_equity=initial_equity)
+
+        position_overrides: dict[str, Decimal] = {
+            p.symbol: p.max_position_pct for p in self.config.pairs if p.max_position_pct is not None
+        }
         self._position_sizer = PositionSizer(
             max_position_pct=self.config.risk.max_position_pct,
             pair_overrides=position_overrides,
         )
 
-        # Circuit breaker: usa el equity total (incluyendo posiciones reconciliadas)
         self._circuit_breaker = CircuitBreaker(
             event_bus=self.event_bus,
             config=self.config.risk,
-            initial_equity=self._portfolio_tracker._initial_equity,
+            initial_equity=initial_equity,
         )
 
-        # Risk manager: evalua cada senal contra todas las reglas de riesgo
         self._risk_manager = RiskManager(
             event_bus=self.event_bus,
             config=self.config.risk,
             portfolio=self._portfolio_tracker,
             sizer=self._position_sizer,
             circuit_breaker=self._circuit_breaker,
+            allow_short=trading.allow_short,
+            leverage=trading.leverage,
         )
 
-        # Trailing stop: reemplaza take-profit fijo con trailing dinámico (3%)
-        # Construir overrides por par desde la config
-        trailing_overrides: dict[str, Decimal] = {}
-        for pair in self.config.pairs:
-            if pair.trailing_pct is not None:
-                trailing_overrides[pair.symbol] = pair.trailing_pct
-        from src.risk.trailing_stop import TrailingStopManager
+        trailing_overrides: dict[str, Decimal] = {
+            p.symbol: p.trailing_pct for p in self.config.pairs if p.trailing_pct is not None
+        }
         self._trailing_stop = TrailingStopManager(
             event_bus=self.event_bus,
-            trailing_pct=Decimal("0.03"),
+            trailing_pct=self.config.risk.trailing_pct,
             pair_overrides=trailing_overrides,
         )
 
-        # Registrar en trailing stop las posiciones reconciliadas al inicio
-        for symbol, pos in self._portfolio_tracker.positions.items():
-            from src.core.events import Side as _Side
-            if pos.side == _Side.BUY:
-                self._trailing_stop.track(symbol, pos.side.value, pos.entry_price)
-                logger.info("Trailing stop tracking reconciled position: %s @ %s", symbol, pos.entry_price)
+        # Despues de cada fill (el PortfolioTracker ya lo proceso porque se suscribio antes):
+        # - el trailing stop sigue exactamente las posiciones que existen;
+        # - el P&L realizado llega al circuit breaker (antes nunca llegaba).
+        realized_seen = {"value": Decimal(0)}
 
-        # Conectar fills al trailing stop para trackear nuevas posiciones
-        from src.core.events import FillEvent
-        async def _on_fill_trailing(event: FillEvent) -> None:
-            self._trailing_stop.track(event.symbol, event.side.value, event.price)
-        self.event_bus.subscribe(FillEvent, _on_fill_trailing, name="TrailingStop.fill")
+        async def _after_fill(event: FillEvent) -> None:
+            position = self._portfolio_tracker.get_position(event.symbol)
+            if position is None:
+                self._trailing_stop.untrack(event.symbol)
+            else:
+                self._trailing_stop.track(event.symbol, position.side.value, position.entry_price)
+            realized = self._portfolio_tracker.realized_pnl
+            delta = realized - realized_seen["value"]
+            realized_seen["value"] = realized
+            if delta != 0:
+                self._circuit_breaker.record_realized_pnl(delta)
 
-        logger.info("Risk management initialized (equity: %s %s)", initial_equity, quote_currency)
+        self.event_bus.subscribe(FillEvent, _after_fill, name="Engine.after_fill")
+
+        logger.info(
+            "Risk management initialized (equity: %s %s, market=%s, leverage=%sx, shorts=%s)",
+            initial_equity, quote, trading.market, trading.leverage, trading.allow_short,
+        )
+
+    async def _fetch_account_equity(self, quote: str) -> Decimal:
+        """Valor total de la cuenta en la moneda quote.
+
+        Futuros: margin balance (saldo + P&L no realizado) de la billetera USDⓈ-M.
+        Spot: saldo quote + valor de las monedas base de los pares configurados.
+        """
+        from decimal import Decimal
+
+        balance = await self._exchange.fetch_balance()
+        equity = Decimal(str((balance.get(quote) or {}).get("total") or 0))
+        if self.config.trading.is_futures:
+            return equity
+        for pair in self.config.pairs:
+            base = pair.symbol.split("/")[0]
+            total = Decimal(str((balance.get(base) or {}).get("total") or 0))
+            if total <= 0:
+                continue
+            try:
+                ticker = await self._exchange.fetch_ticker(pair.symbol)
+                equity += total * Decimal(str(ticker["last"]))
+            except Exception:
+                logger.warning("Could not value %s balance", base)
+        return equity
 
     async def _init_execution(self) -> None:
         """Inicializa el sistema de ejecucion de ordenes.
@@ -513,9 +582,15 @@ class Engine:
             # Modo paper: simular ejecuciones usando el DataStore
             from src.execution.paper_executor import PaperOrderExecutor
 
+            from .markets import quote_currency
+
+            # Comision taker tipica de Binance, para que el paper no infle las ganancias
+            fee_rate = Decimal("0.0005") if self.config.trading.is_futures else Decimal("0.001")
             self._order_executor = PaperOrderExecutor(
                 event_bus=self.event_bus,
                 data_store=self._data_store,
+                simulated_fee_rate=fee_rate,
+                fee_currency=quote_currency(self.config.pairs[0].symbol) if self.config.pairs else "USDC",
             )
             logger.info("Using PaperOrderExecutor (paper trading mode)")
         else:
@@ -525,16 +600,43 @@ class Engine:
             self._order_executor = OrderExecutor(
                 event_bus=self.event_bus,
                 exchange_config=self.config.exchange,
+                market=self.config.trading.market,
+                leverage=self.config.trading.leverage,
+                margin_mode=self.config.trading.margin_mode,
+                symbols=[p.symbol for p in self.config.pairs],
             )
 
-        await self._order_executor.start()
-
-        # Gestor de ordenes abiertas: rastrea y gestiona ordenes activas
+        # El OrderManager se suscribe ANTES que el ejecutor para registrar cada orden
+        # antes de que llegue su fill.
         self._order_manager = OrderManager(
             event_bus=self.event_bus,
             order_executor=self._order_executor,
         )
         await self._order_manager.start()
+
+        await self._order_executor.start()
+
+        if self.config.exchange.mode != "paper":
+            # Solo se operan los simbolos que el exchange acepto (apalancamiento configurado).
+            self._risk_manager.tradeable = self._order_executor.tradeable_symbols
+
+            from src.risk.reconciler import Reconciler
+
+            self._reconciler = Reconciler(
+                event_bus=self.event_bus,
+                executor=self._order_executor,
+                portfolio=self._portfolio_tracker,
+                trailing=self._trailing_stop,
+                risk_manager=self._risk_manager,
+                circuit_breaker=self._circuit_breaker,
+                market=self.config.trading.market,
+                symbols=[p.symbol for p in self.config.pairs],
+                quote=self._quote,
+                stop_loss_pct=self.config.risk.stop_loss_pct,
+                data_store=self._data_store,
+                interval=60,
+            )
+
 
         # Handler de fills: procesa ejecuciones, actualiza DB y notifica
         self._fill_handler = FillHandler(
@@ -606,11 +708,14 @@ class Engine:
         from src.strategy.strategy_manager import StrategyManager
 
         # Cargar parametros AI del config para inyectar ai_weight a las estrategias
-        strategy_params: dict[str, dict[str, Any]] = {}
+        swing_params: dict[str, Any] = {
+            "allow_short": self.config.trading.allow_short,
+            "stop_loss_pct": self.config.risk.stop_loss_pct,
+            "sentiment_weight": 1.0 if self.config.trading.sentiment_vote else 0.0,
+        }
         if self.config.ai.enabled and self.config.ai.config:
-            ai_weight = self.config.ai.config.get("ai_weight", 1.5)
-            # Inyectar ai_weight como parametro de cada tipo de estrategia
-            strategy_params["swing"] = {"ai_weight": ai_weight}
+            swing_params["ai_weight"] = self.config.ai.config.get("ai_weight", 1.5)
+        strategy_params: dict[str, dict[str, Any]] = {"swing": swing_params}
 
         # Crear el gestor de estrategias con todos los componentes necesarios
         self._strategy_manager = StrategyManager(
@@ -623,12 +728,52 @@ class Engine:
         await self._strategy_manager.start()
 
         # Inject sentiment feed into strategies
-        if hasattr(self, '_sentiment_feed') and self._sentiment_feed is not None:
+        if self._sentiment_feed is not None:
             for strategy in self._strategy_manager._strategies:
                 if hasattr(strategy, '_sentiment_feed'):
                     strategy._sentiment_feed = self._sentiment_feed
 
+        await self._preload_candle_history()
         logger.info("Strategies initialized")
+
+    async def _preload_candle_history(self) -> None:
+        """Precarga velas de 1m desde Binance para que las estrategias arranquen listas."""
+        import asyncio
+        import time
+
+        from src.core.markets import exchange_symbol, make_exchange
+
+        targets = [s for s in self._strategy_manager.strategies if hasattr(s, "preload_history")]
+        if not targets:
+            return
+        market = self.config.trading.market
+        limit = max(getattr(s, "history_size", 100) for s in targets)
+        exchange = make_exchange(self.config.exchange, market, authenticated=False)
+        sem = asyncio.Semaphore(5)
+        loaded: dict[str, int] = {}
+
+        async def fetch(symbol: str) -> None:
+            async with sem:
+                try:
+                    rows = await exchange.fetch_ohlcv(exchange_symbol(symbol, market), "1m", limit=limit + 1)
+                except Exception as exc:
+                    logger.warning("Could not preload candles for %s: %s", symbol, exc)
+                    return
+            # La ultima vela todavia esta abierta: se descarta
+            now_ms = int(time.time() * 1000)
+            rows = [r for r in rows if r[0] + 60_000 <= now_ms]
+            for strategy in targets:
+                count = strategy.preload_history(symbol, rows)
+                if count:
+                    loaded[symbol] = count
+
+        try:
+            await asyncio.gather(*(fetch(p.symbol) for p in self.config.pairs))
+        finally:
+            await exchange.close()
+        if loaded:
+            logger.info("Preloaded 1m candle history for %d symbols (%d candles each)",
+                        len(loaded), max(loaded.values()))
 
     async def _init_monitoring(self) -> None:
         """Inicializa los componentes de monitoreo y notificaciones.
@@ -675,9 +820,12 @@ class Engine:
         )
         # Auto-tuner: analiza rendimiento y ajusta parametros cada 6 horas
         from src.risk.auto_tuner import AutoTuner
+        db_path = "data/cryptotrader.db"
+        if self.config.storage.url.startswith("sqlite") and ":///" in self.config.storage.url:
+            db_path = self.config.storage.url.split(":///", 1)[1]
         self._auto_tuner = AutoTuner(
             engine=self,
-            db_path="data/cryptotrader.db",
+            db_path=db_path,
             interval_hours=6,
         )
         await self._auto_tuner.start()

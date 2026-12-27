@@ -52,7 +52,12 @@ def create_app() -> FastAPI:
 
     @app.get("/setup")
     async def setup_page(request: Request):
-        return templates.TemplateResponse(request, "setup.html")
+        from .dependencies import AVAILABLE_PAIRS, NO_FUTURES_PAIRS
+
+        return templates.TemplateResponse(
+            request, "setup.html",
+            {"available_pairs": AVAILABLE_PAIRS, "no_futures": NO_FUTURES_PAIRS},
+        )
 
     @app.get("/trades")
     async def trades_page(request: Request):

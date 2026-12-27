@@ -238,6 +238,7 @@ class OrderEvent(Event):
     take_profit: Decimal | None = None                  # Nivel de take profit
     client_order_id: str = field(default_factory=_uuid) # ID de rastreo del cliente
     strategy_name: str = ""                             # Estrategia que origino la orden
+    reduce_only: bool = False                           # True = orden de cierre (no abre ni agranda)
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,3 +270,47 @@ class FillEvent(Event):
     exchange_order_id: str = ""          # ID asignado por el exchange
     client_order_id: str = ""            # ID del cliente para correlacion
     strategy_name: str = ""              # Estrategia que origino la operacion
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFailedEvent(Event):
+    """Una orden no se pudo ejecutar en el exchange.
+
+    Lo publica el ejecutor cuando el exchange rechaza la orden o no se pudo
+    confirmar. El RiskManager lo usa para reintentar cierres y el monitoreo
+    para alertar (antes estos errores solo quedaban en el log).
+
+    Atributos:
+        symbol: Par de trading.
+        side: Lado de la orden fallida.
+        quantity: Cantidad solicitada.
+        reduce_only: True si era una orden de cierre.
+        reason: Mensaje de error (del exchange o interno).
+        client_order_id: ID de la orden fallida.
+        strategy_name: Estrategia que origino la orden.
+    """
+
+    symbol: str = ""
+    side: Side = Side.BUY
+    quantity: Decimal = Decimal(0)
+    reduce_only: bool = False
+    reason: str = ""
+    client_order_id: str = ""
+    strategy_name: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class AlertEvent(Event):
+    """Aviso operativo para el dashboard y Telegram.
+
+    Atributos:
+        severity: "info", "warning" o "critical".
+        title: Resumen corto.
+        message: Detalle.
+        symbol: Par relacionado (opcional).
+    """
+
+    severity: str = "warning"
+    title: str = ""
+    message: str = ""
+    symbol: str = ""

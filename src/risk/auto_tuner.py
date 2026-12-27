@@ -67,19 +67,35 @@ def _compute_metrics(db_path: str) -> TradeMetrics:
     c.execute("SELECT symbol, side, quantity, price, executed_at FROM trades ORDER BY executed_at")
     trades = c.fetchall()
 
-    # Match buy/sell rounds per symbol
-    open_buys: dict[str, list] = {}
+    # Netear por simbolo: long (buy -> sell) y short (sell -> buy).
+    open_pos: dict[str, dict] = {}
     rounds: list[dict] = []
-
     for symbol, side, qty, price, exec_at in trades:
-        if side == "buy":
-            if symbol not in open_buys:
-                open_buys[symbol] = []
-            open_buys[symbol].append({"qty": qty, "price": price, "at": exec_at})
-        elif side == "sell" and symbol in open_buys and open_buys[symbol]:
-            buy = open_buys[symbol].pop(0)
-            pnl = (price - buy["price"]) * min(qty, buy["qty"])
-            rounds.append({"symbol": symbol, "pnl": pnl, "buy_price": buy["price"], "sell_price": price})
+        qty = float(qty or 0)
+        price = float(price or 0)
+        if qty <= 0 or price <= 0:
+            continue
+        pos = open_pos.get(symbol)
+        if pos is None:
+            open_pos[symbol] = {"side": side, "qty": qty, "price": price}
+            continue
+        if pos["side"] == side:
+            total = pos["qty"] + qty
+            pos["price"] = (pos["price"] * pos["qty"] + price * qty) / total
+            pos["qty"] = total
+            continue
+        close_qty = min(qty, pos["qty"])
+        sign = 1.0 if pos["side"] == "buy" else -1.0
+        pnl = (price - pos["price"]) * close_qty * sign
+        rounds.append({"symbol": symbol, "pnl": pnl, "entry": pos["price"], "exit": price,
+                       "side": "long" if pos["side"] == "buy" else "short"})
+        if qty < pos["qty"] - 1e-12:
+            pos["qty"] -= qty
+        else:
+            leftover = qty - pos["qty"]
+            del open_pos[symbol]
+            if leftover > 1e-12:
+                open_pos[symbol] = {"side": side, "qty": leftover, "price": price}
 
     completed = len(rounds)
     wins = [r for r in rounds if r["pnl"] > 0]

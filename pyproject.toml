@@ -4,13 +4,13 @@ version = "0.1.0"
 description = "Automated crypto trading bot for Binance (spot)"
 requires-python = ">=3.10"
 dependencies = [
-    "ccxt>=4.0",
+    "ccxt==4.5.45",
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
     "pandas>=2.0",
     "numpy>=1.24",
-    "sqlalchemy>=2.0",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
     "aiosqlite>=0.19",
     "asyncpg>=0.29",
     "orjson>=3.9",
@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-telegram = ["python-telegram-bot>=20.0"]
+telegram = []  # el notificador usa aiohttp (viene con ccxt)
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",

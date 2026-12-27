@@ -96,6 +96,7 @@ class CircuitBreaker:
         # Estado del interruptor
         self._tripped = False  # Indica si el interruptor esta activado
         self._trip_reason: str = ""  # Razon por la cual se activo
+        self._trip_rule: str = ""  # Regla que lo activo (max_daily_loss / max_drawdown)
 
         # Suscribirse a ejecuciones para rastrear el P&L realizado
         self._bus.subscribe(FillEvent, self._on_fill, name="CircuitBreaker.fill")
@@ -129,6 +130,9 @@ class CircuitBreaker:
         if self._initial_equity > Decimal(0):
             # Calcular el ratio de perdida diaria respecto al capital inicial
             daily_loss_ratio = -self._daily_realized_pnl / self._initial_equity
+            # Tambien contar lo no realizado: equity actual vs equity al inicio del dia.
+            equity_loss_ratio = (self._initial_equity - self._current_equity) / self._initial_equity
+            daily_loss_ratio = max(daily_loss_ratio, equity_loss_ratio)
             if daily_loss_ratio >= self._max_daily_loss_pct:
                 self._trip(
                     rule="max_daily_loss",
@@ -200,8 +204,36 @@ class CircuitBreaker:
         )
         self._tripped = False  # Desactivar el interruptor
         self._trip_reason = ""  # Limpiar la razon de activacion
+        self._trip_rule = ""
         self._daily_realized_pnl = Decimal(0)  # Reiniciar el P&L diario acumulado
         self._peak_equity = self._current_equity  # Establecer nuevo pico desde el capital actual
+
+    def start_new_day(self, equity: Decimal) -> None:
+        """Nuevo dia (UTC): reinicia el contador diario sin olvidar el pico.
+
+        Si el interruptor estaba activado por perdida diaria, se rearma. Si fue
+        por drawdown, queda activado hasta un reset manual (reinicio del bot).
+        """
+        self._daily_realized_pnl = Decimal(0)
+        self._initial_equity = equity
+        self._current_equity = equity
+        if self._tripped and self._trip_rule == "max_daily_loss":
+            logger.warning("New day: re-arming circuit breaker (was: %s)", self._trip_reason)
+            self._tripped = False
+            self._trip_reason = ""
+            self._trip_rule = ""
+        logger.info("Circuit breaker new day, equity=%s peak=%s", equity, self._peak_equity)
+
+    @property
+    def snapshot(self) -> dict:
+        """Estado para el dashboard."""
+        return {
+            "tripped": self._tripped,
+            "reason": self._trip_reason,
+            "day_start_equity": float(self._initial_equity),
+            "peak_equity": float(self._peak_equity),
+            "current_equity": float(self._current_equity),
+        }
 
     def reset_daily(self, equity: Decimal) -> None:
         """Reinicia los contadores diarios para un nuevo dia de trading.
@@ -246,6 +278,7 @@ class CircuitBreaker:
 
         self._tripped = True
         self._trip_reason = message
+        self._trip_rule = rule
         logger.critical("CIRCUIT BREAKER TRIPPED: %s", message)
 
         # Construir el evento de alerta critica

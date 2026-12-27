@@ -151,11 +151,39 @@ def test_trips_on_drawdown_exceeding_threshold(breaker: CircuitBreaker):
     assert breaker.is_tripped is True
 
 
-def test_does_not_trip_below_drawdown_threshold(breaker: CircuitBreaker):
-    """Breaker should NOT trip when drawdown is below 10%."""
+def test_does_not_trip_below_drawdown_threshold(event_bus: EventBus):
+    """Breaker should NOT trip when drawdown is below 10% (daily limit set high to isolate)."""
+    config = RiskConfig(max_daily_loss_pct=Decimal("0.50"))
+    breaker = CircuitBreaker(event_bus=event_bus, config=config, initial_equity=Decimal("10000"))
     breaker.update_equity(Decimal("9500"))  # 5% drawdown
 
     assert breaker.is_tripped is False
+
+
+def test_daily_loss_counts_unrealized_equity_drop(breaker: CircuitBreaker):
+    """La perdida diaria incluye lo no realizado: -5% de equity con limite 3% corta el dia."""
+    breaker.update_equity(Decimal("9800"))  # -2%
+    assert breaker.is_tripped is False
+    breaker.update_equity(Decimal("9690"))  # -3.1%
+    assert breaker.is_tripped is True
+    assert "Daily loss" in breaker.trip_reason
+
+
+def test_new_day_rearms_daily_loss_but_not_drawdown(event_bus: EventBus):
+    """Un nuevo dia rearma el corte por perdida diaria; el de drawdown queda activado."""
+    config = RiskConfig(max_daily_loss_pct=Decimal("0.03"), max_drawdown_pct=Decimal("0.10"))
+    cb = CircuitBreaker(event_bus=event_bus, config=config, initial_equity=Decimal("10000"))
+    cb.update_equity(Decimal("9650"))  # -3.5% en el dia
+    assert cb.is_tripped is True
+    cb.start_new_day(Decimal("9650"))
+    assert cb.is_tripped is False
+
+    cb2 = CircuitBreaker(event_bus=event_bus, config=RiskConfig(max_daily_loss_pct=Decimal("0.50")),
+                         initial_equity=Decimal("10000"))
+    cb2.update_equity(Decimal("8900"))  # -11% drawdown
+    assert cb2.is_tripped is True
+    cb2.start_new_day(Decimal("8900"))
+    assert cb2.is_tripped is True
 
 
 def test_drawdown_tracks_peak_rising_equity(breaker: CircuitBreaker):
@@ -175,7 +203,7 @@ def test_drawdown_tracks_peak_rising_equity(breaker: CircuitBreaker):
 
 def test_drawdown_with_custom_threshold(event_bus: EventBus):
     """Verify custom max_drawdown_pct is respected."""
-    config = RiskConfig(max_drawdown_pct=Decimal("0.05"))  # 5%
+    config = RiskConfig(max_drawdown_pct=Decimal("0.05"), max_daily_loss_pct=Decimal("0.50"))  # 5%
     cb = CircuitBreaker(event_bus=event_bus, config=config, initial_equity=Decimal("10000"))
 
     cb.update_equity(Decimal("9600"))  # 4% drawdown
@@ -280,7 +308,7 @@ def test_reset_daily_resets_pnl_accumulator(breaker: CircuitBreaker):
 
 def test_reset_daily_updates_equity_fields(event_bus: EventBus):
     """reset_daily() should update initial, peak, and current equity."""
-    config = RiskConfig()
+    config = RiskConfig(max_daily_loss_pct=Decimal("0.50"))
     cb = CircuitBreaker(event_bus=event_bus, config=config, initial_equity=Decimal("10000"))
 
     cb.update_equity(Decimal("11000"))  # peak = 11k, current = 11k
@@ -593,7 +621,7 @@ async def test_risk_alert_event_published_on_trip(event_bus: EventBus):
 @pytest.mark.asyncio
 async def test_risk_alert_drawdown_event(event_bus: EventBus):
     """Drawdown trip should publish a RiskAlertEvent with rule 'max_drawdown'."""
-    config = RiskConfig()
+    config = RiskConfig(max_daily_loss_pct=Decimal("0.50"))
     alerts: list[RiskAlertEvent] = []
 
     async def on_alert(event: RiskAlertEvent) -> None:

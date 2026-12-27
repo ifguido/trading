@@ -29,6 +29,8 @@ from src.core.events import (
     TickEvent,
 )
 from src.strategy.base_strategy import BaseStrategy
+from src.ai.feature_engineer import MIN_CANDLES_FOR_FEATURES, compute_features_dataframe
+from src.strategy.swing.votes import VoteParams, technical_votes
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +125,8 @@ class SwingStrategy(BaseStrategy):
             str(self._params.get("take_profit_pct", _DEFAULT_TAKE_PROFIT_PCT))
         )
         self._min_confidence: float = self._params.get("min_confidence", _DEFAULT_MIN_CONFIDENCE)
+        # Futuros: una senal bajista abre un short. Spot: solo cierra el long.
+        self._allow_short: bool = bool(self._params.get("allow_short", False))
 
         # Peso del voto AI (1.5 = vale mas que un indicador individual)
         self._ai_weight: float = float(self._params.get("ai_weight", 1.5))
@@ -132,6 +136,13 @@ class SwingStrategy(BaseStrategy):
 
         # Referencia al feed de sentiment (se inyecta desde el engine)
         self._sentiment_feed: Any | None = None
+
+        self._vote_params = VoteParams(
+            fast_ma=self._fast_ma, slow_ma=self._slow_ma, rsi_period=self._rsi_period,
+            rsi_overbought=self._rsi_overbought, rsi_oversold=self._rsi_oversold,
+            macd_fast=self._macd_fast, macd_slow=self._macd_slow, macd_signal=self._macd_signal,
+            bb_period=self._bb_period, bb_std=self._bb_std,
+        )
 
         # DataFrames de velas por simbolo: symbol -> DataFrame
         self._candles: dict[str, pd.DataFrame] = {}
@@ -215,6 +226,55 @@ class SwingStrategy(BaseStrategy):
 
     # ── Interno: Acumulacion de velas ─────────────────────────────────
 
+    async def _get_ai_signal(self, symbol: str):
+        """Prediccion de IA con features calculadas desde las velas de 1m de la estrategia.
+
+        Usa la misma funcion que el entrenamiento y el backtest
+        (``compute_features_dataframe``), sobre velas cerradas de 1 minuto.
+        """
+        if self._ai_model is None:
+            return None
+        df = self._candles.get(symbol)
+        if df is None or len(df) < MIN_CANDLES_FOR_FEATURES:
+            return None
+        try:
+            row = compute_features_dataframe(df).iloc[-1]
+            if row.isna().any():
+                return None
+            return await self._ai_model.predict(row.to_dict())
+        except Exception:
+            logger.warning("Error obteniendo senal AI para %s", symbol, exc_info=True)
+            return None
+
+    @property
+    def history_size(self) -> int:
+        """Cantidad de velas de 1m que conviene precargar (la ventana que se mantiene)."""
+        return max(self._slow_ma, self._macd_slow, self._bb_period) * 5
+
+    def preload_history(self, symbol: str, rows: list[list]) -> int:
+        """Carga velas historicas cerradas ([ts, o, h, l, c, v]) sin evaluar senales.
+
+        Evita esperar ``min_candles`` minutos despues de cada reinicio y hace que
+        los indicadores largos (MACD) salgan bien calculados desde el arranque.
+        """
+        if symbol not in self._candles or not rows:
+            return 0
+        df = pd.DataFrame(
+            [
+                {
+                    "timestamp": int(r[0]),
+                    "open": float(r[1]),
+                    "high": float(r[2]),
+                    "low": float(r[3]),
+                    "close": float(r[4]),
+                    "volume": float(r[5] or 0),
+                }
+                for r in rows
+            ]
+        )
+        self._candles[symbol] = df.iloc[-self.history_size:].reset_index(drop=True)
+        return len(self._candles[symbol])
+
     def _append_candle(self, event: CandleEvent) -> None:
         """Agrega un evento de vela al DataFrame del simbolo.
 
@@ -246,7 +306,7 @@ class SwingStrategy(BaseStrategy):
         )
 
         # Mantener ventana movil para prevenir crecimiento ilimitado de memoria
-        max_rows = max(self._slow_ma, self._macd_slow, self._bb_period) * 5
+        max_rows = self.history_size
         if len(self._candles[symbol]) > max_rows:
             self._candles[symbol] = (
                 self._candles[symbol].iloc[-max_rows:].reset_index(drop=True)
@@ -414,95 +474,25 @@ class SwingStrategy(BaseStrategy):
             Par de trading a evaluar.
         """
         df = self._candles[symbol]
-        close = df["close"]  # Serie de precios de cierre
 
-        # Calcular indicadores usando pandas / numpy puro
-        fast_ma = self._compute_sma(close, self._fast_ma)
-        slow_ma = self._compute_sma(close, self._slow_ma)
-        rsi = self._compute_rsi(close, self._rsi_period)
-        macd_line, macd_signal_line, macd_hist = self._compute_macd(
-            close, self._macd_fast, self._macd_slow, self._macd_signal
-        )
-        bb_lower, bb_middle, bb_upper = self._compute_bbands(
-            close, self._bb_period, self._bb_std
-        )
-
-        # Verificar que los indicadores tengan valores validos (no NaN)
-        if fast_ma.iloc[-1] is np.nan or slow_ma.iloc[-1] is np.nan:
-            return
-        if np.isnan(rsi.iloc[-1]):
-            return
-        if np.isnan(macd_line.iloc[-1]) or np.isnan(bb_lower.iloc[-1]):
+        # Votos 1-4 (medias, RSI, MACD, Bollinger): misma funcion que usa el backtest
+        last = technical_votes(df, self._vote_params).iloc[-1]
+        if not bool(last["valid"]):
             return
 
-        # Valores mas recientes de cada indicador
-        current_fast_ma = fast_ma.iloc[-1]  # MA rapida actual
-        current_slow_ma = slow_ma.iloc[-1]  # MA lenta actual
-        prev_fast_ma = fast_ma.iloc[-2]  # MA rapida periodo anterior
-        prev_slow_ma = slow_ma.iloc[-2]  # MA lenta periodo anterior
-        current_rsi = rsi.iloc[-1]  # RSI actual
-        current_close = close.iloc[-1]  # Precio de cierre actual
+        current_fast_ma = float(last["fast_ma"])
+        current_slow_ma = float(last["slow_ma"])
+        current_rsi = float(last["rsi"])
+        current_close = float(last["close"])
+        current_macd = float(last["macd"])
+        current_macd_hist = float(last["macd_hist"])
+        current_bbl = float(last["bb_lower"])
+        current_bbu = float(last["bb_upper"])
 
-        current_macd = macd_line.iloc[-1]  # Linea MACD actual
-        current_macd_hist = macd_hist.iloc[-1]  # Histograma MACD actual
-
-        current_bbl = bb_lower.iloc[-1]  # Banda Bollinger inferior actual
-        current_bbu = bb_upper.iloc[-1]  # Banda Bollinger superior actual
-
-        # ── Puntuar cada indicador ─────────────────────────────────────
-        # Cada indicador vota: +1 alcista, -1 bajista, 0 neutral
-        bullish_votes = 0.0  # Acumulador de votos alcistas
-        bearish_votes = 0.0  # Acumulador de votos bajistas
-        # total_indicators comienza en 4 (tecnicos) y sube si AI esta activo
+        bullish_votes = float(last["bull"])
+        bearish_votes = float(last["bear"])
+        # total_indicators comienza en 4 (tecnicos) y sube si AI/sentiment votan
         total_indicators = 4.0
-
-        # 1) MA Crossover — cruce de medias moviles
-        # Cruce alcista: MA rapida cruza por encima de MA lenta
-        ma_crossover_up = prev_fast_ma <= prev_slow_ma and current_fast_ma > current_slow_ma
-        # Cruce bajista: MA rapida cruza por debajo de MA lenta
-        ma_crossover_down = prev_fast_ma >= prev_slow_ma and current_fast_ma < current_slow_ma
-        # Posicion relativa sin cruce (señal mas debil)
-        ma_bullish = current_fast_ma > current_slow_ma
-        ma_bearish = current_fast_ma < current_slow_ma
-
-        if ma_crossover_up:
-            bullish_votes += 1  # Cruce alcista confirmado = voto completo
-        elif ma_crossover_down:
-            bearish_votes += 1  # Cruce bajista confirmado = voto completo
-        elif ma_bullish:
-            bullish_votes += 0.5  # Posicion alcista sin cruce = medio voto
-        elif ma_bearish:
-            bearish_votes += 0.5  # Posicion bajista sin cruce = medio voto
-
-        # 2) RSI — sobrecompra/sobreventa
-        if current_rsi <= self._rsi_oversold:
-            bullish_votes += 1  # Sobrevendido = posible rebote alcista
-        elif current_rsi >= self._rsi_overbought:
-            bearish_votes += 1  # Sobrecomprado = posible correccion bajista
-        elif current_rsi < 45:
-            bullish_votes += 0.25  # Zona ligeramente alcista
-        elif current_rsi > 55:
-            bearish_votes += 0.25  # Zona ligeramente bajista
-
-        # 3) MACD — momentum (impulso del mercado)
-        if current_macd_hist > 0 and current_macd > 0:
-            bullish_votes += 1  # Histograma y MACD positivos = impulso alcista fuerte
-        elif current_macd_hist < 0 and current_macd < 0:
-            bearish_votes += 1  # Histograma y MACD negativos = impulso bajista fuerte
-        elif current_macd_hist > 0:
-            bullish_votes += 0.5  # Solo histograma positivo = impulso alcista debil
-        elif current_macd_hist < 0:
-            bearish_votes += 0.5  # Solo histograma negativo = impulso bajista debil
-
-        # 4) Bollinger Bands — posicion del precio relativa a las bandas
-        if current_close <= current_bbl:
-            bullish_votes += 1  # Precio en banda inferior = posible rebote
-        elif current_close >= current_bbu:
-            bearish_votes += 1  # Precio en banda superior = posible reversa
-        elif current_close < (current_bbl + current_bbu) / 2:
-            bullish_votes += 0.25  # Precio bajo la media = leve sesgo alcista
-        elif current_close > (current_bbl + current_bbu) / 2:
-            bearish_votes += 0.25  # Precio sobre la media = leve sesgo bajista
 
         # 5) AI Vote — prediccion del modelo de machine learning
         ai_prediction = None
@@ -526,7 +516,7 @@ class SwingStrategy(BaseStrategy):
             )
 
         # 6) Sentiment Vote — funding rates + whale activity
-        if self._sentiment_feed is not None:
+        if self._sentiment_feed is not None and self._sentiment_weight > 0:
             sentiment = self._sentiment_feed.latest.get(symbol)
             if sentiment is not None and abs(sentiment.sentiment_score) > 0.1:
                 total_indicators += self._sentiment_weight
@@ -557,12 +547,11 @@ class SwingStrategy(BaseStrategy):
             return
 
         # Determinar direccion basada en el score neto
-        # En spot trading solo se puede ir LONG o CLOSE (no se puede shortear)
+        # Spot: LONG o CLOSE. Futuros (allow_short): LONG o SHORT.
         if net_score > 0:
             direction = SignalDirection.LONG
         elif net_score < 0:
-            # Bearish en spot = cerrar posición si existe, no shortear
-            direction = SignalDirection.CLOSE
+            direction = SignalDirection.SHORT if self._allow_short else SignalDirection.CLOSE
         else:
             return
 

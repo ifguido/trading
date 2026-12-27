@@ -82,14 +82,75 @@ A signal is only emitted when confidence >= 0.4 (40% confluence). No single indi
 ## Risk Controls
 
 ```yaml
-max_position_pct: 40%         # Max 40% of portfolio per trade
-max_total_exposure_pct: 90%   # Max 90% total exposure
-max_concurrent_positions: 6   # Max open positions at once
-max_daily_loss_pct: 3%        # Circuit breaker: stops trading for the day
-max_drawdown_pct: 10%         # Circuit breaker: stops trading on drawdown
-mandatory_stop_loss: true     # Every order must have a stop-loss
-trailing_stop: 3%             # Dynamic trailing stop (replaces fixed take-profit)
+risk_per_trade_pct: 2%        # Size so a stop-loss hit loses ~2% of equity
+stop_loss_pct: 2%             # Stop-loss placed ON Binance at entry
+trailing_pct: 3%              # Trailing stop from the best price
+max_position_pct: 30%         # Margin per position (notional = margin x leverage)
+max_total_exposure_pct: 300%  # Total notional / equity
+max_concurrent_positions: 3
+max_daily_loss_pct: 6%        # Includes unrealized PnL; re-arms next UTC day
+max_drawdown_pct: 18%         # From peak; stays tripped until manual reset
+mandatory_stop_loss: true
 ```
+
+Safety nets:
+
+- **Exchange-side stop-loss** on every position. In futures, if Binance rejects the stop,
+  the position is closed immediately.
+- **Guaranteed closes**: a failed close is retried (15s, 30s, 60s, 120s...) until the
+  position is gone, and shows up as a banner in the dashboard.
+- **Reconciler** (every 60s): compares the bot's positions with Binance, adopts or drops
+  positions that differ, re-places missing stops, syncs equity and feeds the circuit breaker.
+- **Health panel**: failed orders, pending closes, circuit breaker state and recent alerts
+  on `/live` and the private dashboard. Optional Telegram alerts.
+
+---
+
+## Futures (USDⓈ-M perpetuals)
+
+```yaml
+trading:
+  market: futures        # spot | futures
+  leverage: 3
+  margin_mode: isolated
+  allow_short: true      # bearish signals open shorts
+  paper_equity: 110      # simulated capital in paper mode
+```
+
+- Pairs keep the `BTC/USDC` format; the bot trades the `BTC/USDC:USDC` perpetual and skips
+  pairs with no USDC perpetual (DOT, ATOM, APT, OP, INJ).
+- Leverage, isolated margin and one-way position mode are set on startup.
+- Before going live: enable **Futures** on the API key (never withdrawals) and transfer USDC
+  from Spot to the USDⓈ-M Futures wallet.
+- Check the account with `python scripts/futures_check.py` (read-only) and
+  `python scripts/futures_check.py --trade` (opens and closes a minimum position).
+- `scripts/balance.py` shows both wallets; `scripts/liquidate.py [--futures] --confirm`
+  closes everything (stop the bot first).
+
+---
+
+## Backtest and model training
+
+```bash
+python scripts/download_history.py --days 90          # 1m futures candles (public API, no key)
+python scripts/backtest.py --from 2026-11-27           # strategy from settings.yaml, live risk rules
+python scripts/train_model.py --test-from 2026-11-27   # train before the date, measure after it
+```
+
+The backtest uses the same vote function as the live bot (`src/strategy/swing/votes.py`),
+plus stop-loss, trailing stop, leverage, position limits, circuit breakers, fees and slippage.
+It does not simulate funding payments or the sentiment vote.
+
+Findings (Dec 2026, 15 USDC perpetuals, 90 days of 1m data):
+
+| Config | 90 days | Last 30 days (unseen) |
+|---|---|---|
+| Old: min_conf 0.2, flip on every opposite signal | loses 18% in ~4 days (-95% without circuit breaker) | -95% |
+| Current: min_conf 0.6, exits only by stop/trailing | +4.4%, max DD 12.9%, 31 trades | +5.7%, max DD 6.7%, 16 trades |
+
+The AI model showed no out-of-sample edge (53% hit rate, -0.9 bps per signal vs 14 bps
+round-trip cost), so `ai.enabled` is false. 31 trades is a small sample: treat the result as
+"stops bleeding", not as proven profit.
 
 ---
 
@@ -231,8 +292,12 @@ All configuration lives in `config/settings.yaml`:
 ```yaml
 exchange:
   name: binance
-  mode: live              # live | paper | sandbox
+  mode: paper             # live | paper | sandbox
   rate_limit: true
+
+trading:
+  market: futures         # spot | futures
+  leverage: 3
 
 pairs:
   - symbol: BTC/USDC
@@ -240,8 +305,10 @@ pairs:
     strategy: swing
 
 risk:
-  max_position_pct: 0.40
-  max_daily_loss_pct: 0.03
+  risk_per_trade_pct: 0.02
+  stop_loss_pct: 0.02
+  max_position_pct: 0.30
+  max_daily_loss_pct: 0.06
   mandatory_stop_loss: true
 
 ai:

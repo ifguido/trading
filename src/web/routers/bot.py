@@ -59,8 +59,15 @@ async def stop_bot() -> dict:
 async def bot_status() -> BotStatusResponse:
     """Get current bot status."""
     mgr = get_engine_manager()
+    health = None
+    if mgr.engine is not None and hasattr(mgr.engine, "status"):
+        try:
+            health = mgr.engine.status()
+        except Exception:
+            health = None
     return BotStatusResponse(
         state=mgr.state.value,
         uptime_seconds=mgr.uptime,
         error=mgr.last_error,
+        health=health,
     )

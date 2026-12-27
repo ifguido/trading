@@ -18,11 +18,11 @@ from __future__ import annotations
 import os
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 # ── Modelos de Configuracion Pydantic ──────────────────────────────
@@ -103,6 +103,12 @@ class RiskConfig(BaseModel):
     max_daily_loss_pct: Decimal = Decimal("0.03")         # Max 3% de perdida diaria
     max_drawdown_pct: Decimal = Decimal("0.10")           # Max 10% de drawdown
     mandatory_stop_loss: bool = True                       # Stop loss obligatorio en toda orden
+    flip_on_opposite: bool = True  # False: una senal contraria no da vuelta; sale por stop/trailing
+    # Fraccion del equity que se pierde si salta el stop. None = usar max_daily_loss_pct
+    # (comportamiento historico).
+    risk_per_trade_pct: Decimal | None = None
+    stop_loss_pct: Decimal = Decimal("0.02")               # Distancia del stop-loss desde la entrada
+    trailing_pct: Decimal = Decimal("0.03")                # Distancia del trailing stop desde el pico
 
     @field_validator("*", mode="before")
     @classmethod
@@ -125,6 +131,37 @@ class RiskConfig(BaseModel):
         if info.field_name and "pct" in info.field_name and isinstance(v, (int, float)):
             return Decimal(str(v))
         return v
+
+
+class TradingConfig(BaseModel):
+    """Tipo de mercado y apalancamiento.
+
+    Atributos:
+        market: "spot" (solo compras) o "futures" (perpetuos USDC-M, long y short).
+        leverage: Apalancamiento por posicion (solo futures). En spot se fuerza a 1.
+        margin_mode: "isolated" (cada posicion arriesga solo su margen) o "cross".
+        allow_short: Permitir abrir posiciones cortas (solo futures).
+    """
+    market: Literal["spot", "futures"] = "spot"
+    leverage: int = 1
+    margin_mode: Literal["isolated", "cross"] = "isolated"
+    allow_short: bool = False
+    paper_equity: Decimal = Decimal("10000")  # Capital simulado en modo paper
+    sentiment_vote: bool = True  # Voto de funding/ballenas en la estrategia (sin historico para backtest)
+
+    @model_validator(mode="after")
+    def _check(self) -> "TradingConfig":
+        if self.market == "spot":
+            # En spot no hay apalancamiento ni cortos.
+            self.leverage = 1
+            self.allow_short = False
+        elif not 1 <= self.leverage <= 20:
+            raise ValueError(f"trading.leverage must be between 1 and 20, got {self.leverage}")
+        return self
+
+    @property
+    def is_futures(self) -> bool:
+        return self.market == "futures"
 
 
 class AIConfig(BaseModel):
@@ -199,6 +236,7 @@ class AppConfig(BaseModel):
     """
 
     exchange: ExchangeConfig = Field(default_factory=ExchangeConfig)
+    trading: TradingConfig = Field(default_factory=TradingConfig)
     pairs: list[PairConfig] = Field(default_factory=list)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
