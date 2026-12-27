@@ -535,14 +535,15 @@ class SwingStrategy(BaseStrategy):
         # Confianza normalizada entre 0 y 1
         confidence = abs(net_score) / total_indicators
 
+        # Minimo efectivo: el del par (settings.yaml) o el global
+        min_conf = self._symbol_overrides.get(symbol, {}).get("min_confidence", self._min_confidence)
         logger.info(
             "%s | bull=%.1f bear=%.1f net=%.1f conf=%.2f (min=%.2f) rsi=%.1f",
             symbol, bullish_votes, bearish_votes, net_score, confidence,
-            self._min_confidence, current_rsi,
+            min_conf, current_rsi,
         )
 
         # Si la confianza no alcanza el minimo, no emitir señal
-        min_conf = self._symbol_overrides.get(symbol, {}).get("min_confidence", self._min_confidence)
         if confidence < min_conf:
             return
 
