@@ -45,6 +45,7 @@ async def _download_symbol(exchange, symbol: str, market: str, timeframe: str, d
     existing = load_history(symbol, market, timeframe)
     start = int((time.time() - days * 86400) * 1000)
     now_ms = int(time.time() * 1000)
+    tf_ms = int(exchange.parse_timeframe(timeframe) * 1000)  # duracion de una vela
     ex_sym = exchange_symbol(symbol, market)
     rows: list[list] = []
 
@@ -59,19 +60,19 @@ async def _download_symbol(exchange, symbol: str, market: str, timeframe: str, d
             since = batch[-1][0] + 1
 
     if existing.empty:
-        await fetch_range(start, now_ms - 60_000)
+        await fetch_range(start, now_ms - tf_ms)
     else:
         first = int(existing["timestamp"].min())
-        if first > start + 60_000:
+        if first > start + tf_ms:
             # Completar hacia atras lo que falta (si el par existia en esa fecha)
             await fetch_range(start, first)
-        await fetch_range(int(existing["timestamp"].max()) + 1, now_ms - 60_000)
+        await fetch_range(int(existing["timestamp"].max()) + 1, now_ms - tf_ms)
     new = pd.DataFrame(rows, columns=COLUMNS)
     df = pd.concat([existing, new], ignore_index=True) if not existing.empty else new
     df = df.drop_duplicates("timestamp").sort_values("timestamp")
     df = df[df["timestamp"] >= start]
     # La ultima vela puede estar abierta
-    df = df[df["timestamp"] + 60_000 <= now_ms]
+    df = df[df["timestamp"] + tf_ms <= now_ms]
     df.to_csv(path, index=False, compression="gzip")
     return len(df)
 
