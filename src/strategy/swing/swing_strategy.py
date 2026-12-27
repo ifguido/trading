@@ -29,6 +29,7 @@ from src.core.events import (
     TickEvent,
 )
 from src.strategy.base_strategy import BaseStrategy
+from src.ai.feature_engineer import MIN_CANDLES_FOR_FEATURES, compute_features_dataframe
 from src.strategy.swing.votes import VoteParams, technical_votes
 
 logger = logging.getLogger(__name__)
@@ -224,6 +225,26 @@ class SwingStrategy(BaseStrategy):
         await self._evaluate(event.symbol)
 
     # ── Interno: Acumulacion de velas ─────────────────────────────────
+
+    async def _get_ai_signal(self, symbol: str):
+        """Prediccion de IA con features calculadas desde las velas de 1m de la estrategia.
+
+        Usa la misma funcion que el entrenamiento y el backtest
+        (``compute_features_dataframe``), sobre velas cerradas de 1 minuto.
+        """
+        if self._ai_model is None:
+            return None
+        df = self._candles.get(symbol)
+        if df is None or len(df) < MIN_CANDLES_FOR_FEATURES:
+            return None
+        try:
+            row = compute_features_dataframe(df).iloc[-1]
+            if row.isna().any():
+                return None
+            return await self._ai_model.predict(row.to_dict())
+        except Exception:
+            logger.warning("Error obteniendo senal AI para %s", symbol, exc_info=True)
+            return None
 
     @property
     def history_size(self) -> int:
@@ -495,7 +516,7 @@ class SwingStrategy(BaseStrategy):
             )
 
         # 6) Sentiment Vote — funding rates + whale activity
-        if self._sentiment_feed is not None:
+        if self._sentiment_feed is not None and self._sentiment_weight > 0:
             sentiment = self._sentiment_feed.latest.get(symbol)
             if sentiment is not None and abs(sentiment.sentiment_score) > 0.1:
                 total_indicators += self._sentiment_weight

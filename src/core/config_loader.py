@@ -103,6 +103,7 @@ class RiskConfig(BaseModel):
     max_daily_loss_pct: Decimal = Decimal("0.03")         # Max 3% de perdida diaria
     max_drawdown_pct: Decimal = Decimal("0.10")           # Max 10% de drawdown
     mandatory_stop_loss: bool = True                       # Stop loss obligatorio en toda orden
+    flip_on_opposite: bool = True  # False: una senal contraria no da vuelta; sale por stop/trailing
     # Fraccion del equity que se pierde si salta el stop. None = usar max_daily_loss_pct
     # (comportamiento historico).
     risk_per_trade_pct: Decimal | None = None
@@ -146,6 +147,7 @@ class TradingConfig(BaseModel):
     margin_mode: Literal["isolated", "cross"] = "isolated"
     allow_short: bool = False
     paper_equity: Decimal = Decimal("10000")  # Capital simulado en modo paper
+    sentiment_vote: bool = True  # Voto de funding/ballenas en la estrategia (sin historico para backtest)
 
     @model_validator(mode="after")
     def _check(self) -> "TradingConfig":

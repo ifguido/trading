@@ -129,6 +129,31 @@ trading:
 
 ---
 
+## Backtest and model training
+
+```bash
+python scripts/download_history.py --days 90          # 1m futures candles (public API, no key)
+python scripts/backtest.py --from 2026-11-27           # strategy from settings.yaml, live risk rules
+python scripts/train_model.py --test-from 2026-11-27   # train before the date, measure after it
+```
+
+The backtest uses the same vote function as the live bot (`src/strategy/swing/votes.py`),
+plus stop-loss, trailing stop, leverage, position limits, circuit breakers, fees and slippage.
+It does not simulate funding payments or the sentiment vote.
+
+Findings (Dec 2026, 15 USDC perpetuals, 90 days of 1m data):
+
+| Config | 90 days | Last 30 days (unseen) |
+|---|---|---|
+| Old: min_conf 0.2, flip on every opposite signal | loses 18% in ~4 days (-95% without circuit breaker) | -95% |
+| Current: min_conf 0.6, exits only by stop/trailing | +4.4%, max DD 12.9%, 31 trades | +5.7%, max DD 6.7%, 16 trades |
+
+The AI model showed no out-of-sample edge (53% hit rate, -0.9 bps per signal vs 14 bps
+round-trip cost), so `ai.enabled` is false. 31 trades is a small sample: treat the result as
+"stops bleeding", not as proven profit.
+
+---
+
 ## Quick Start
 
 ### Prerequisites

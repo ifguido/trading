@@ -711,6 +711,7 @@ class Engine:
         swing_params: dict[str, Any] = {
             "allow_short": self.config.trading.allow_short,
             "stop_loss_pct": self.config.risk.stop_loss_pct,
+            "sentiment_weight": 1.0 if self.config.trading.sentiment_vote else 0.0,
         }
         if self.config.ai.enabled and self.config.ai.config:
             swing_params["ai_weight"] = self.config.ai.config.get("ai_weight", 1.5)

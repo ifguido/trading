@@ -11,29 +11,30 @@ trading:
   margin_mode: isolated  # cada posicion arriesga solo su propio margen
   allow_short: true      # en futuros: las senales bajistas abren shorts
   paper_equity: 110      # capital simulado en modo paper (igual al real)
+  sentiment_vote: false  # sin historico para validarlo en backtest: apagado
 
 # En futuros el bot descarta solo los pares sin perpetuo USDC (DOT, ATOM, APT, OP, INJ).
 pairs:
-- {symbol: BTC/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: ETH/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: SOL/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: BNB/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: XRP/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: ADA/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: AVAX/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: DOGE/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: LINK/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: DOT/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: LTC/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: TRX/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: ATOM/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: NEAR/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: SUI/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: APT/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: ARB/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: OP/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: INJ/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
-- {symbol: TIA/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: BTC/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: ETH/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: SOL/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: BNB/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: XRP/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: ADA/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: AVAX/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: DOGE/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: LINK/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: DOT/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: LTC/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: TRX/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: ATOM/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: NEAR/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: SUI/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: APT/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: ARB/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: OP/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: INJ/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
+- {symbol: TIA/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.6}
 
 risk:
   # Futuros: max_position_pct es el MARGEN por posicion; el nocional es margen x apalancamiento.
@@ -46,9 +47,10 @@ risk:
   max_daily_loss_pct: 0.06      # corta el dia al -6% (se rearma al dia siguiente)
   max_drawdown_pct: 0.18        # corta todo al -18% desde el maximo (hasta reiniciar)
   mandatory_stop_loss: true
+  flip_on_opposite: false       # la senal contraria NO da vuelta: sale por stop o trailing (backtest)
 
 ai:
-  enabled: true
+  enabled: false   # el modelo no mostro ventaja en datos no vistos (scripts/train_model.py)
   model_class: src.ai.local_model.LocalModel
   config:
     model_path: models/model.joblib

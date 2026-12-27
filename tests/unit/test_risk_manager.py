@@ -586,3 +586,19 @@ async def test_inflight_entry_released_on_fill(
                                        stop_loss=Decimal("99"), entry_price=Decimal("100")))
     assert portfolio.open_position_count == 3
     assert roomy_rm._active_inflight() == {}
+
+
+@pytest.mark.asyncio
+async def test_opposite_signal_ignored_when_flip_disabled(
+    bus: EventBus, portfolio: PortfolioTracker, sizer: PositionSizer,
+    circuit_breaker: CircuitBreaker, capture: OrderCapture,
+) -> None:
+    cfg = RiskConfig(max_position_pct=Decimal("0.10"), max_total_exposure_pct=Decimal("5"),
+                     max_concurrent_positions=3, mandatory_stop_loss=True, flip_on_opposite=False)
+    RiskManager(event_bus=bus, config=cfg, portfolio=portfolio, sizer=sizer,
+                circuit_breaker=circuit_breaker, allow_short=True, leverage=3)
+    portfolio.add_position("BTC/USDT", Side.BUY, Decimal("0.2"), Decimal("29000"))
+    await bus.publish(_make_signal(direction=SignalDirection.SHORT, stop_loss=Decimal("31000"),
+                                   entry_price=Decimal("30000")))
+    assert capture.orders == []
+    assert portfolio.get_position("BTC/USDT").side == Side.BUY

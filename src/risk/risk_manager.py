@@ -167,7 +167,11 @@ class RiskManager:
             logger.info("Signal for %s ignored: an entry order is already in flight", symbol)
             return
 
-        # Posicion en la direccion contraria: cerrar primero (flip).
+        # Posicion en la direccion contraria: dar vuelta (flip) o mantener.
+        if position is not None and position.side != want_side and not self._cfg.flip_on_opposite:
+            logger.info("Signal %s for %s ignored: %s position open, exits via stop/trailing",
+                        direction.value, symbol, position.side.value)
+            return
         if position is not None and position.side != want_side:
             logger.info("Flipping %s: closing %s before opening %s",
                         symbol, position.side.value, want_side.value)

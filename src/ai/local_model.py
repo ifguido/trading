@@ -128,6 +128,26 @@ class LocalModel:
             logger.exception("Error cargando modelo desde %s", self._model_path)
             return
 
+        # La lista de features viaja con el modelo (model_metadata.json al lado)
+        meta_path = self._model_path.with_name("model_metadata.json")
+        if meta_path.exists():
+            try:
+                import json
+
+                names = json.loads(meta_path.read_text()).get("feature_names")
+                if names:
+                    self._feature_names = list(names)
+            except Exception:
+                logger.warning("No se pudo leer %s — usando features por defecto", meta_path)
+        expected = getattr(self._model, "n_features_in_", None)
+        if expected is not None and expected != len(self._feature_names):
+            logger.error(
+                "El modelo espera %d features pero hay %d nombres — IA desactivada (HOLD)",
+                expected, len(self._feature_names),
+            )
+            self._model = None
+            return
+
         # Intentar cargar el scaler (opcional pero recomendado)
         if self._scaler_path.exists():
             try:
@@ -137,10 +157,8 @@ class LocalModel:
                 logger.exception("Error cargando scaler desde %s", self._scaler_path)
                 self._scaler = None
         else:
-            logger.warning(
-                "Archivo de scaler no encontrado: %s — predicciones sin normalizar",
-                self._scaler_path,
-            )
+            # Los modelos de arboles (HistGradientBoosting) no necesitan scaler
+            logger.info("Sin scaler (%s): el modelo usa las features tal cual", self._scaler_path)
 
         self._is_loaded = True
         logger.info("LocalModel listo (model_id=%s)", self._model_id)

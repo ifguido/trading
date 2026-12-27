@@ -36,76 +36,64 @@ _FAST_MA = 10
 _SLOW_MA = 30
 
 # Ventanas de retorno para capturar momentum a distintas escalas
-_RETURN_WINDOWS = [1, 5, 15, 30]
+_RETURN_WINDOWS = [1, 5, 15, 30, 60]
 
 # Mínimo de candles necesarios para calcular todos los features
-MIN_CANDLES_FOR_FEATURES = 50
+MIN_CANDLES_FOR_FEATURES = 70
 
 
 def compute_features_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Computa features técnicos para cada fila de un DataFrame OHLCV.
+    """Computa features para cada fila de un DataFrame OHLCV (velas de 1 minuto).
 
-    Diseñada para entrenamiento: recibe un DataFrame completo y devuelve
-    otro DataFrame con una columna por feature, alineado por índice.
-    Las primeras filas tendrán NaN hasta que haya suficientes datos
-    para calcular todos los indicadores.
-
-    Parámetros
-    ----------
-    df : pd.DataFrame
-        DataFrame con columnas: open, high, low, close, volume.
-        Opcionalmente 'timestamp' (epoch ms) para features temporales.
-
-    Retorna
-    -------
-    pd.DataFrame
-        DataFrame con una columna por feature, mismo índice que df.
+    Todas las features son adimensionales (retornos, proporciones, z-scores):
+    el mismo modelo sirve para monedas de precios muy distintos (BTC y ARB).
+    Las primeras filas tienen NaN hasta que hay datos suficientes.
     """
-    features = pd.DataFrame(index=df.index)  # DataFrame de salida con mismo índice
-    # Extraer series OHLCV como float para cálculos numéricos
+    features = pd.DataFrame(index=df.index)
     close = df["close"].astype(float)
+    open_ = df["open"].astype(float) if "open" in df.columns else close
     high = df["high"].astype(float)
     low = df["low"].astype(float)
     volume = df["volume"].astype(float)
+    safe_close = close.replace(0, np.nan)
 
-    # ── Retornos a distintas ventanas (momentum multi-escala) ──────────
     for w in _RETURN_WINDOWS:
         features[f"return_{w}"] = close.pct_change(w)
 
-    # ── RSI (Relative Strength Index) ──────────────────────────────────
-    features["rsi"] = _compute_rsi_series(close, _RSI_PERIOD)
+    features["rsi"] = _compute_rsi_series(close, _RSI_PERIOD) / 100.0
 
-    # ── MACD (línea, señal, histograma) ────────────────────────────────
-    macd_line, macd_signal, macd_hist = _compute_macd_series(
-        close, _MACD_FAST, _MACD_SLOW, _MACD_SIGNAL
-    )
-    features["macd"] = macd_line
-    features["macd_signal"] = macd_signal
-    features["macd_histogram"] = macd_hist
+    macd_line, macd_signal, macd_hist = _compute_macd_series(close, _MACD_FAST, _MACD_SLOW, _MACD_SIGNAL)
+    features["macd"] = macd_line / safe_close
+    features["macd_signal"] = macd_signal / safe_close
+    features["macd_histogram"] = macd_hist / safe_close
 
-    # ── Bollinger Bands — posición normalizada ─────────────────────────
     features["bb_position"] = _compute_bb_position_series(close, _BB_PERIOD, _BB_STD)
 
-    # ── Ratios de volumen ──────────────────────────────────────────────
     vol_sma = volume.rolling(window=20).mean()
-    features["volume_ratio"] = volume / vol_sma.replace(0, np.nan)
+    features["volume_ratio"] = np.log1p(volume / vol_sma.replace(0, np.nan))
 
-    # ── Volatilidad (desviación estándar de retornos, ventana 20) ──────
-    features["volatility"] = close.pct_change().rolling(window=20).std()
+    ret1 = close.pct_change()
+    vol20 = ret1.rolling(window=20).std()
+    vol60 = ret1.rolling(window=60).std()
+    features["volatility"] = vol20
+    features["volatility_60"] = vol60
+    features["volatility_ratio"] = vol20 / vol60.replace(0, np.nan)
 
-    # ── Ratios de medias móviles ───────────────────────────────────────
     fast_ma = close.rolling(window=_FAST_MA).mean()
     slow_ma = close.rolling(window=_SLOW_MA).mean()
-    features["ma_ratio"] = fast_ma / slow_ma.replace(0, np.nan)
+    features["ma_ratio"] = fast_ma / slow_ma.replace(0, np.nan) - 1.0
 
-    # ── Rango del candle (high-low) normalizado por close ──────────────
-    features["candle_range"] = (high - low) / close.replace(0, np.nan)
+    features["candle_range"] = (high - low) / safe_close
+    features["candle_body"] = (close - open_) / safe_close
+    features["dist_high_60"] = close / high.rolling(window=60).max() - 1.0
+    features["dist_low_60"] = close / low.rolling(window=60).min() - 1.0
 
-    # ── Features temporales (hora y día de la semana) ──────────────────
     if "timestamp" in df.columns:
         ts = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-        features["hour"] = ts.dt.hour / 23.0  # Normalizado [0, 1]
-        features["day_of_week"] = ts.dt.dayofweek / 6.0  # Normalizado [0, 1]
+        hour = ts.dt.hour + ts.dt.minute / 60.0
+        features["hour_sin"] = np.sin(2 * np.pi * hour / 24.0)
+        features["hour_cos"] = np.cos(2 * np.pi * hour / 24.0)
+        features["day_of_week"] = ts.dt.dayofweek / 6.0
 
     return features
 
@@ -188,21 +176,25 @@ def get_feature_names() -> list[str]:
         Lista de nombres de features en el orden esperado por el modelo.
     """
     # Construir lista de nombres en el mismo orden que compute_features_dataframe
-    base = []
-    for w in _RETURN_WINDOWS:
-        base.append(f"return_{w}")  # Features de retorno multi-escala
+    base = [f"return_{w}" for w in _RETURN_WINDOWS]
     base.extend([
-        "rsi",              # Relative Strength Index
-        "macd",             # Línea MACD
-        "macd_signal",      # Línea de señal del MACD
-        "macd_histogram",   # Histograma MACD (momentum)
-        "bb_position",      # Posición normalizada en Bollinger Bands
-        "volume_ratio",     # Ratio de volumen actual vs promedio
-        "volatility",       # Desviación estándar de retornos
-        "ma_ratio",         # Ratio de medias móviles (fast/slow)
-        "candle_range",     # Rango del candle normalizado
-        "hour",             # Hora del día (normalizada)
-        "day_of_week",      # Día de la semana (normalizado)
+        "rsi",               # RSI / 100
+        "macd",              # MACD / precio
+        "macd_signal",       # senal MACD / precio
+        "macd_histogram",    # histograma MACD / precio
+        "bb_position",       # posicion en Bollinger (z-score / 2)
+        "volume_ratio",      # log(1 + volumen / promedio 20)
+        "volatility",        # desvio de retornos 20 velas
+        "volatility_60",     # desvio de retornos 60 velas
+        "volatility_ratio",  # volatilidad reciente vs. de fondo
+        "ma_ratio",          # media 10 / media 30 - 1
+        "candle_range",      # (max - min) / cierre
+        "candle_body",       # (cierre - apertura) / cierre
+        "dist_high_60",      # distancia al maximo de 60 velas
+        "dist_low_60",       # distancia al minimo de 60 velas
+        "hour_sin",          # hora del dia (ciclica)
+        "hour_cos",
+        "day_of_week",       # dia de la semana / 6
     ])
     return base
 
