@@ -66,39 +66,15 @@
         <!-- Trading Pairs -->
         <div class="bg-gray-900 border border-gray-800 rounded-lg p-5 space-y-3">
             <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wide">Trading Pairs</h2>
+            <p class="text-xs text-gray-500">En futuros solo se operan los pares con perpetuo USDC; los marcados "sin futuros" se ignoran.</p>
             <div id="pairs-grid" class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                {% for pair in available_pairs %}
                 <label class="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" value="BTC/USDC" checked class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
-                    <span class="text-sm">BTC/USDC</span>
+                    <input type="checkbox" value="{{ pair }}" class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
+                    <span class="text-sm">{{ pair }}</span>
+                    {% if pair in no_futures %}<span class="text-xs text-gray-500">(sin futuros)</span>{% endif %}
                 </label>
-                <label class="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" value="ETH/USDC" checked class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
-                    <span class="text-sm">ETH/USDC</span>
-                </label>
-                <label class="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" value="SOL/USDC" class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
-                    <span class="text-sm">SOL/USDC</span>
-                </label>
-                <label class="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" value="BNB/USDC" class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
-                    <span class="text-sm">BNB/USDC</span>
-                </label>
-                <label class="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" value="XRP/USDC" class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
-                    <span class="text-sm">XRP/USDC</span>
-                </label>
-                <label class="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" value="ADA/USDC" class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
-                    <span class="text-sm">ADA/USDC</span>
-                </label>
-                <label class="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" value="AVAX/USDC" class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
-                    <span class="text-sm">AVAX/USDC</span>
-                </label>
-                <label class="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" value="DOGE/USDC" class="pair-cb rounded bg-gray-800 border-gray-600 text-brand-500 focus:ring-brand-500">
-                    <span class="text-sm">DOGE/USDC</span>
-                </label>
+                {% endfor %}
             </div>
         </div>
 

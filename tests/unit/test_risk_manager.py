@@ -190,12 +190,12 @@ async def test_long_signal_produces_order(
 
 
 @pytest.mark.asyncio
-async def test_short_signal_produces_sell_order(
+async def test_short_signal_spot_without_position_is_ignored(
     bus: EventBus,
     risk_manager: RiskManager,
     capture: OrderCapture,
 ) -> None:
-    """A valid SHORT signal should produce a SELL OrderEvent."""
+    """Spot (shorts deshabilitados): un SHORT sin posicion no genera ordenes."""
     signal = _make_signal(
         direction=SignalDirection.SHORT,
         stop_loss=Decimal("31000"),
@@ -203,10 +203,23 @@ async def test_short_signal_produces_sell_order(
         entry_price=Decimal("30000"),
     )
     await bus.publish(signal)
+    assert capture.orders == []
 
+
+@pytest.mark.asyncio
+async def test_short_signal_spot_closes_existing_long(
+    bus: EventBus,
+    risk_manager: RiskManager,
+    portfolio: PortfolioTracker,
+    capture: OrderCapture,
+) -> None:
+    """Spot: un SHORT con un long abierto cierra el long (reduce_only SELL)."""
+    portfolio.add_position("BTC/USDT", Side.BUY, Decimal("0.5"), Decimal("30000"))
+    await bus.publish(_make_signal(direction=SignalDirection.SHORT, stop_loss=Decimal("31000")))
     assert len(capture.orders) == 1
-    order = capture.orders[0]
-    assert order.side == Side.SELL
+    assert capture.orders[0].side == Side.SELL
+    assert capture.orders[0].reduce_only is True
+    assert capture.orders[0].quantity == Decimal("0.5")
 
 
 @pytest.mark.asyncio
@@ -275,36 +288,16 @@ async def test_signal_rejected_max_concurrent_positions(
 
 
 @pytest.mark.asyncio
-async def test_signal_allowed_for_existing_position_symbol(
+async def test_same_direction_signal_for_held_symbol_is_ignored(
     bus: EventBus,
     risk_manager: RiskManager,
     portfolio: PortfolioTracker,
     capture: OrderCapture,
 ) -> None:
-    """When max positions reached, a signal for an already-held symbol should still pass.
-
-    Use tiny position sizes so the total-exposure check (50% of 100k equity)
-    is not triggered.
-    """
-    # Fill up 3 positions including BTC/USDT -- keep exposure well under 50%
+    """Una senal en la misma direccion de una posicion abierta no agranda la posicion."""
     portfolio.add_position("BTC/USDT", Side.BUY, Decimal("0.1"), Decimal("30000"))
-    portfolio.add_position("ETH/USDT", Side.BUY, Decimal("1"), Decimal("2000"))
-    portfolio.add_position("SOL/USDT", Side.BUY, Decimal("10"), Decimal("100"))
-
-    assert portfolio.open_position_count == 3
-    # Exposure = 0.1*30000 + 1*2000 + 10*100 = 3000 + 2000 + 1000 = 6000
-    # 6000 / 100000 = 6% -- well under the 50% limit
-
-    # Signal for BTC/USDT should pass since we already hold it
-    signal = _make_signal(
-        symbol="BTC/USDT",
-        direction=SignalDirection.LONG,
-    )
-    await bus.publish(signal)
-
-    assert len(capture.orders) == 1, (
-        "Expected an OrderEvent for existing position symbol even at max positions"
-    )
+    await bus.publish(_make_signal(symbol="BTC/USDT", direction=SignalDirection.LONG))
+    assert capture.orders == []
 
 
 @pytest.mark.asyncio
@@ -399,3 +392,197 @@ async def test_close_signal_ignored_when_no_position(
     assert len(capture.orders) == 0, (
         "Expected no OrderEvent for CLOSE signal with no open position"
     )
+
+
+# ---------------------------------------------------------------------------
+# Futuros: shorts, flips y cierres garantizados
+# ---------------------------------------------------------------------------
+
+
+class AutoFill:
+    """Ejecutor falso: convierte cada OrderEvent en un FillEvent al precio dado."""
+
+    def __init__(self, bus: EventBus, price: Decimal, fail_closes: bool = False) -> None:
+        self.bus = bus
+        self.price = price
+        self.fail_closes = fail_closes
+        bus.subscribe(OrderEvent, self.handler, name="autofill")
+
+    async def handler(self, event: OrderEvent) -> None:
+        from src.core.events import FillEvent, OrderFailedEvent
+
+        if event.reduce_only and self.fail_closes:
+            await self.bus.publish(OrderFailedEvent(
+                symbol=event.symbol, side=event.side, quantity=event.quantity,
+                reduce_only=True, reason="insufficient balance", client_order_id=event.client_order_id,
+            ))
+            return
+        await self.bus.publish(FillEvent(
+            symbol=event.symbol, side=event.side, quantity=event.quantity, price=self.price,
+            client_order_id=event.client_order_id, strategy_name=event.strategy_name,
+        ))
+
+
+@pytest_asyncio.fixture
+async def futures_rm(
+    bus: EventBus,
+    risk_config: RiskConfig,
+    portfolio: PortfolioTracker,
+    sizer: PositionSizer,
+    circuit_breaker: CircuitBreaker,
+    capture: OrderCapture,
+) -> RiskManager:
+    return RiskManager(
+        event_bus=bus, config=risk_config, portfolio=portfolio, sizer=sizer,
+        circuit_breaker=circuit_breaker, allow_short=True, leverage=3,
+    )
+
+
+@pytest.mark.asyncio
+async def test_futures_short_signal_produces_sell_order(
+    bus: EventBus, futures_rm: RiskManager, capture: OrderCapture,
+) -> None:
+    signal = _make_signal(direction=SignalDirection.SHORT, stop_loss=Decimal("31000"),
+                          entry_price=Decimal("30000"))
+    await bus.publish(signal)
+    assert len(capture.orders) == 1
+    order = capture.orders[0]
+    assert order.side == Side.SELL
+    assert order.reduce_only is False
+    assert order.stop_loss == Decimal("31000")
+
+
+@pytest.mark.asyncio
+async def test_futures_short_rejected_when_stop_below_entry(
+    bus: EventBus, futures_rm: RiskManager, capture: OrderCapture,
+) -> None:
+    signal = _make_signal(direction=SignalDirection.SHORT, stop_loss=Decimal("29000"),
+                          entry_price=Decimal("30000"))
+    await bus.publish(signal)
+    assert capture.orders == []
+
+
+@pytest.mark.asyncio
+async def test_futures_leverage_scales_position_cap(
+    bus: EventBus, futures_rm: RiskManager, capture: OrderCapture,
+) -> None:
+    """Con 3x el tope de nocional es margen (10%) x 3 = 30% del equity."""
+    signal = _make_signal(direction=SignalDirection.LONG, stop_loss=Decimal("29999"),
+                          entry_price=Decimal("30000"))
+    await bus.publish(signal)
+    order = capture.orders[0]
+    notional = order.quantity * Decimal("30000")
+    assert Decimal("29000") <= notional <= Decimal("30000")
+
+
+@pytest.mark.asyncio
+async def test_futures_flip_closes_long_then_opens_short(
+    bus: EventBus, futures_rm: RiskManager, portfolio: PortfolioTracker, capture: OrderCapture,
+) -> None:
+    AutoFill(bus, Decimal("30000"))
+    portfolio.add_position("BTC/USDT", Side.BUY, Decimal("0.2"), Decimal("29000"))
+    await bus.publish(_make_signal(direction=SignalDirection.SHORT, stop_loss=Decimal("31000"),
+                                   entry_price=Decimal("30000")))
+    assert len(capture.orders) == 2
+    close, open_ = capture.orders
+    assert close.reduce_only is True and close.side == Side.SELL and close.quantity == Decimal("0.2")
+    assert open_.reduce_only is False and open_.side == Side.SELL
+    position = portfolio.get_position("BTC/USDT")
+    assert position is not None and position.side == Side.SELL
+
+
+@pytest.mark.asyncio
+async def test_failed_close_is_retried_until_position_is_gone(
+    bus: EventBus, futures_rm: RiskManager, portfolio: PortfolioTracker, capture: OrderCapture,
+) -> None:
+    filler = AutoFill(bus, Decimal("30000"), fail_closes=True)
+    portfolio.add_position("BTC/USDT", Side.BUY, Decimal("0.2"), Decimal("29000"))
+
+    await bus.publish(SignalEvent(symbol="BTC/USDT", direction=SignalDirection.CLOSE,
+                                  strategy_name="trailing_stop"))
+    assert "BTC/USDT" in futures_rm.pending_closes
+    assert futures_rm.pending_closes["BTC/USDT"].last_error == "insufficient balance"
+
+    # Todavia no vencio la espera: no reintenta
+    await futures_rm.retry_due_closes()
+    assert len(capture.orders) == 1
+
+    # Vence la espera y ahora el exchange acepta: se cierra y se limpia
+    futures_rm.pending_closes["BTC/USDT"].next_try = 0
+    filler.fail_closes = False
+    await futures_rm.retry_due_closes()
+    assert len(capture.orders) == 2
+    assert not portfolio.has_position("BTC/USDT")
+    assert "BTC/USDT" not in futures_rm.pending_closes
+
+
+@pytest.mark.asyncio
+async def test_new_entry_rejected_while_close_pending(
+    bus: EventBus, futures_rm: RiskManager, portfolio: PortfolioTracker, capture: OrderCapture,
+) -> None:
+    AutoFill(bus, Decimal("30000"), fail_closes=True)
+    portfolio.add_position("BTC/USDT", Side.BUY, Decimal("0.2"), Decimal("29000"))
+    await bus.publish(_make_signal(direction=SignalDirection.SHORT, stop_loss=Decimal("31000"),
+                                   entry_price=Decimal("30000")))
+    # Intento de flip: el cierre falla -> no abre el short
+    assert len(capture.orders) == 1
+    assert capture.orders[0].reduce_only is True
+    assert portfolio.get_position("BTC/USDT").side == Side.BUY
+
+
+@pytest_asyncio.fixture
+async def roomy_rm(
+    bus: EventBus, portfolio: PortfolioTracker, sizer: PositionSizer,
+    circuit_breaker: CircuitBreaker, capture: OrderCapture,
+) -> RiskManager:
+    """Futuros con exposicion holgada, para probar solo el maximo de posiciones."""
+    cfg = RiskConfig(max_position_pct=Decimal("0.10"), max_total_exposure_pct=Decimal("5"),
+                     max_concurrent_positions=3, max_daily_loss_pct=Decimal("0.02"),
+                     max_drawdown_pct=Decimal("0.10"), mandatory_stop_loss=True)
+    return RiskManager(event_bus=bus, config=cfg, portfolio=portfolio, sizer=sizer,
+                       circuit_breaker=circuit_breaker, allow_short=True, leverage=3)
+
+
+@pytest.mark.asyncio
+async def test_inflight_entries_count_toward_max_positions(
+    bus: EventBus, roomy_rm: RiskManager, capture: OrderCapture,
+) -> None:
+    """Sin fills todavia (ordenes en camino), no se aprueban mas de max_concurrent_positions."""
+    from src.core.events import OrderFailedEvent
+
+    symbols = ["A/USDT", "B/USDT", "C/USDT", "D/USDT", "E/USDT"]
+    for sym in symbols:
+        await bus.publish(_make_signal(symbol=sym, direction=SignalDirection.LONG,
+                                       stop_loss=Decimal("99"), entry_price=Decimal("100")))
+    approved = [o.symbol for o in capture.orders]
+    assert approved == symbols[:3]
+
+    # Una entrada falla en el exchange: libera su lugar
+    await bus.publish(OrderFailedEvent(symbol="B/USDT", side=Side.BUY, quantity=Decimal("1"),
+                                       reduce_only=False, reason="Margin is insufficient."))
+    await bus.publish(_make_signal(symbol="D/USDT", direction=SignalDirection.LONG,
+                                   stop_loss=Decimal("99"), entry_price=Decimal("100")))
+    assert [o.symbol for o in capture.orders][-1] == "D/USDT"
+    assert len(capture.orders) == 4
+
+
+@pytest.mark.asyncio
+async def test_duplicate_signal_while_entry_in_flight_is_ignored(
+    bus: EventBus, futures_rm: RiskManager, capture: OrderCapture,
+) -> None:
+    for _ in range(2):
+        await bus.publish(_make_signal(symbol="A/USDT", direction=SignalDirection.LONG,
+                                       stop_loss=Decimal("99"), entry_price=Decimal("100")))
+    assert len(capture.orders) == 1
+
+
+@pytest.mark.asyncio
+async def test_inflight_entry_released_on_fill(
+    bus: EventBus, roomy_rm: RiskManager, portfolio: PortfolioTracker, capture: OrderCapture,
+) -> None:
+    AutoFill(bus, Decimal("100"))
+    for sym in ["A/USDT", "B/USDT", "C/USDT"]:
+        await bus.publish(_make_signal(symbol=sym, direction=SignalDirection.LONG,
+                                       stop_loss=Decimal("99"), entry_price=Decimal("100")))
+    assert portfolio.open_position_count == 3
+    assert roomy_rm._active_inflight() == {}

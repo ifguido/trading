@@ -13,7 +13,46 @@ async function pollStatus() {
     } catch (e) { console.error('Status poll failed', e); }
 }
 
+function escHtml(t) {
+    return String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function fmtPrice(v) {
+    const n = parseFloat(v);
+    return n >= 100 ? n.toFixed(2) : n.toPrecision(5);
+}
+
+// Aviso de estado: errores, circuit breaker, cierres pendientes, ordenes fallidas.
+function renderHealthBanner(data) {
+    let el = document.getElementById('health-banner');
+    if (!el) {
+        const main = document.querySelector('main');
+        if (!main) return;
+        el = document.createElement('div');
+        el.id = 'health-banner';
+        main.prepend(el);
+    }
+    const h = data.health || {};
+    const msgs = [];
+    if (data.state === 'ERROR' && data.error) msgs.push('El bot se detuvo por un error: ' + escHtml(data.error));
+    if (h.circuit_breaker && h.circuit_breaker.tripped) msgs.push('Circuit breaker activado: ' + escHtml(h.circuit_breaker.reason));
+    const pend = h.pending_closes ? Object.entries(h.pending_closes) : [];
+    if (pend.length) msgs.push('Cierres pendientes: ' + pend.map(([s, p]) => `${escHtml(s)} (${p.attempts} intentos: ${escHtml(p.last_error)})`).join('; '));
+    if (h.failed_orders_24h) msgs.push(`Órdenes fallidas en 24h: ${h.failed_orders_24h}` + (h.last_error ? ' — última: ' + escHtml(h.last_error.symbol) + ' ' + escHtml(h.last_error.message) : ''));
+    const info = h.market ? `${escHtml(h.mode)} · ${escHtml(h.market)}${h.market === 'futures' ? ' · ' + h.leverage + 'x' : ''}${h.allow_short ? ' · long/short' : ' · solo long'}` : '';
+    if (msgs.length) {
+        el.className = 'mb-4 rounded-lg border px-4 py-3 text-sm border-red-800 bg-red-950/60 text-red-200';
+        el.innerHTML = (info ? `<div class="text-xs text-red-300 mb-1">${info}</div>` : '') + msgs.join('<br>');
+    } else if (info) {
+        el.className = 'mb-4 rounded-lg border px-4 py-2 text-xs border-gray-800 bg-gray-900 text-gray-400';
+        el.innerHTML = info;
+    } else {
+        el.className = 'hidden';
+    }
+}
+
 function updateStatusUI(data) {
+    renderHealthBanner(data);
     const dot = document.getElementById('status-dot');
     const text = document.getElementById('status-text');
     const uptime = document.getElementById('uptime-text');
@@ -167,10 +206,10 @@ async function loadPortfolio() {
                 tbody.innerHTML = d.positions.map(p => `
                     <tr class="border-b border-gray-800/50">
                         <td class="py-2 px-2">${p.symbol}</td>
-                        <td class="py-2 px-2 ${p.side==='buy'?'text-green-400':'text-red-400'}">${p.side.toUpperCase()}</td>
+                        <td class="py-2 px-2 ${p.side==='buy'?'text-green-400':'text-red-400'}">${p.side==='buy'?'LONG':'SHORT'}</td>
                         <td class="py-2 px-2 text-right">${parseFloat(p.qty).toFixed(6)}</td>
-                        <td class="py-2 px-2 text-right">${parseFloat(p.entry_price).toFixed(2)}</td>
-                        <td class="py-2 px-2 text-right">${parseFloat(p.current_price).toFixed(2)}</td>
+                        <td class="py-2 px-2 text-right">${fmtPrice(p.entry_price)}</td>
+                        <td class="py-2 px-2 text-right">${fmtPrice(p.current_price)}</td>
                         <td class="py-2 px-2 text-right ${p.unrealized_pnl>=0?'pnl-positive':'pnl-negative'}">${parseFloat(p.unrealized_pnl).toFixed(2)}</td>
                     </tr>
                 `).join('');

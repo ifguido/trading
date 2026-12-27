@@ -124,7 +124,8 @@ class MarketSentimentFeed:
 
         # 1. Funding rate from futures
         funding_rate = 0.0
-        futures_symbol = _FUTURES_MAP.get(symbol)
+        # Funding del perpetuo USDT (el mas liquido) de la misma moneda base.
+        futures_symbol = _FUTURES_MAP.get(symbol) or f"{symbol.split('/')[0]}/USDT:USDT"
         if futures_symbol:
             try:
                 fr = await self._exchange.fetch_funding_rate(futures_symbol)

@@ -1,98 +1,52 @@
 exchange:
   name: binance
-  mode: live
+  mode: paper            # paper = simulado con precios reales | live = plata real
   sandbox: false
   rate_limit: true
-  options:
-    defaultType: spot
+  options: {}
+
+trading:
+  market: futures        # spot | futures (perpetuos USDC-M de Binance)
+  leverage: 3            # apalancamiento por posicion
+  margin_mode: isolated  # cada posicion arriesga solo su propio margen
+  allow_short: true      # en futuros: las senales bajistas abren shorts
+  paper_equity: 110      # capital simulado en modo paper (igual al real)
+
+# En futuros el bot descarta solo los pares sin perpetuo USDC (DOT, ATOM, APT, OP, INJ).
 pairs:
-- symbol: BTC/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: ETH/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: SOL/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: BNB/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: XRP/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: ADA/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: AVAX/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: DOGE/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: LINK/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: DOT/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: LTC/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: TRX/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: ATOM/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: NEAR/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: SUI/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: APT/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: ARB/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: OP/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: INJ/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
-- symbol: TIA/USDC
-  timeframes: [1m, 5m]
-  strategy: swing
-  min_confidence: 0.12
+- {symbol: BTC/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: ETH/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: SOL/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: BNB/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: XRP/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: ADA/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: AVAX/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: DOGE/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: LINK/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: DOT/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: LTC/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: TRX/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: ATOM/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: NEAR/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: SUI/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: APT/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: ARB/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: OP/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: INJ/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+- {symbol: TIA/USDC, timeframes: [1m, 5m], strategy: swing, min_confidence: 0.2}
+
 risk:
-  max_position_pct: 0.8
-  max_total_exposure_pct: 1.0
-  max_concurrent_positions: 6
-  max_daily_loss_pct: 0.06
-  max_drawdown_pct: 0.18
+  # Futuros: max_position_pct es el MARGEN por posicion; el nocional es margen x apalancamiento.
+  max_position_pct: 0.30        # 30% del equity como margen -> 0.9x equity de nocional a 3x (3 pos = 90% del saldo)
+  max_total_exposure_pct: 3.0   # nocional total / equity (3 posiciones llenas a 3x)
+  max_concurrent_positions: 3
+  risk_per_trade_pct: 0.02      # si salta el stop se pierde ~2% del equity
+  stop_loss_pct: 0.02           # stop-loss en Binance a 2% de la entrada
+  trailing_pct: 0.03            # trailing stop a 3% del mejor precio
+  max_daily_loss_pct: 0.06      # corta el dia al -6% (se rearma al dia siguiente)
+  max_drawdown_pct: 0.18        # corta todo al -18% desde el maximo (hasta reiniciar)
   mandatory_stop_loss: true
+
 ai:
   enabled: true
   model_class: src.ai.local_model.LocalModel
@@ -101,10 +55,13 @@ ai:
     scaler_path: models/scaler.joblib
     ai_weight: 1.5
     confidence_threshold: 0.4
+
 telegram:
   enabled: false
+
 storage:
   url: ${DATABASE_URL}
+
 logging:
   level: INFO
   json_format: true

@@ -23,7 +23,7 @@ from decimal import Decimal
 from typing import Any
 
 from src.core.event_bus import EventBus
-from src.core.events import FillEvent, OrderEvent, OrderType, Side
+from src.core.events import FillEvent, OrderEvent, OrderType, Side, TickEvent
 from src.data.data_store import DataStore
 
 logger = logging.getLogger(__name__)
@@ -124,6 +124,8 @@ class PaperOrderExecutor:
 
         self._running = False  # Indicador de estado de ejecucion
         self._orders: list[PaperOrder] = []  # Historial de ordenes en papel ejecutadas
+        # Stop-loss simulados por simbolo: (lado de la posicion, precio de stop, cantidad)
+        self._stops: dict[str, tuple[Side, Decimal, Decimal]] = {}
 
     # -- Ciclo de vida -------------------------------------------------------
 
@@ -143,6 +145,7 @@ class PaperOrderExecutor:
             self._handle_order_event,
             name="PaperOrderExecutor",
         )
+        self._event_bus.subscribe(TickEvent, self._on_tick, name="PaperOrderExecutor.stops")
         self._running = True
         logger.info("PaperOrderExecutor started (paper trading mode)")
 
@@ -158,6 +161,7 @@ class PaperOrderExecutor:
         self._running = False
         # Desuscribirse del bus de eventos
         self._event_bus.unsubscribe(OrderEvent, self._handle_order_event)
+        self._event_bus.unsubscribe(TickEvent, self._on_tick)
         logger.info(
             "PaperOrderExecutor stopped (%d paper orders executed)",
             len(self._orders),
@@ -232,6 +236,11 @@ class PaperOrderExecutor:
             client_order_id=event.client_order_id,
             strategy_name=event.strategy_name,
         )
+        # Simular el stop-loss de proteccion como en el exchange real.
+        if event.reduce_only:
+            self._stops.pop(event.symbol, None)
+        elif event.stop_loss is not None:
+            self._stops[event.symbol] = (event.side, event.stop_loss, event.quantity)
         await self._event_bus.publish(fill_event)
 
         logger.info(
@@ -305,6 +314,34 @@ class PaperOrderExecutor:
         return price * quantity * self._simulated_fee_rate
 
     # -- Metodos Sin Efecto (Compatibilidad con OrderManager) ----------------
+
+    async def _on_tick(self, event: TickEvent) -> None:
+        """Ejecuta el stop-loss simulado si el precio lo cruza."""
+        stop = self._stops.get(event.symbol)
+        if stop is None or event.last <= 0:
+            return
+        position_side, stop_price, qty = stop
+        hit = event.last <= stop_price if position_side == Side.BUY else event.last >= stop_price
+        if not hit:
+            return
+        self._stops.pop(event.symbol, None)
+        close_side = Side.SELL if position_side == Side.BUY else Side.BUY
+        logger.info("[PAPER] Stop-loss hit %s @ %s (stop=%s)", event.symbol, event.last, stop_price)
+        await self._event_bus.publish(FillEvent(
+            symbol=event.symbol,
+            side=close_side,
+            quantity=qty,
+            price=event.last,
+            fee=self._calculate_fee(event.last, qty),
+            fee_currency=self._fee_currency,
+            exchange_order_id=f"paper-sl-{uuid.uuid4().hex[:8]}",
+            client_order_id=f"paper-sl-{uuid.uuid4().hex[:8]}",
+            strategy_name="stop_loss",
+        ))
+
+    @property
+    def exchange(self) -> None:
+        return None
 
     async def cancel_order(
         self, exchange_order_id: str, symbol: str

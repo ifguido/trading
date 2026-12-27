@@ -14,10 +14,26 @@ router = APIRouter(prefix="/api/public", tags=["public"])
 @router.get("/status")
 async def public_status() -> dict:
     mgr = get_engine_manager()
-    return {
+    result: dict = {
         "state": mgr.state.value,
         "uptime_seconds": mgr.uptime,
+        "error": mgr.last_error,
     }
+    if mgr.engine is not None and hasattr(mgr.engine, "status"):
+        try:
+            health = mgr.engine.status()
+        except Exception:
+            health = {}
+        # Version publica: sin lista de pares ni detalles internos de mas.
+        result["health"] = {
+            k: health.get(k) for k in (
+                "mode", "market", "leverage", "allow_short", "circuit_breaker",
+                "pending_closes", "failed_orders_24h", "fills_24h", "last_fill_age_s",
+                "last_error", "reconciler",
+            )
+        }
+        result["health"]["alerts"] = (health.get("alerts") or [])[:10]
+    return result
 
 
 @router.get("/portfolio", response_model=PortfolioResponse)

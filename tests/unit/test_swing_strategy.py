@@ -50,7 +50,7 @@ def _make_candle(
     """Build a CandleEvent with sensible defaults."""
     return CandleEvent(
         symbol=symbol,
-        timeframe="1h",
+        timeframe="1m",  # la estrategia evalua velas de 1 minuto
         open=open_,
         high=high,
         low=low,
@@ -203,6 +203,7 @@ async def strategy(bus: EventBus, capture: SignalCapture) -> SwingStrategy:
             "min_confidence": 0.25,  # lower threshold so trends trigger signals
             "fast_ma": 10,
             "slow_ma": 30,
+            "allow_short": True,  # futuros: bajista = SHORT
         },
     )
     await strat.initialize()
@@ -295,7 +296,7 @@ async def test_uptrend_emits_long_signal(
     assert sig.symbol == "BTC/USDT"
     assert sig.strategy_name == "test_swing"
     assert sig.stop_loss is not None
-    assert sig.take_profit is not None
+    assert sig.take_profit is None  # la salida la maneja el trailing stop
     assert sig.confidence > 0
 
 
@@ -321,7 +322,7 @@ async def test_downtrend_emits_short_signal(
     assert sig.symbol == "BTC/USDT"
     assert sig.strategy_name == "test_swing"
     assert sig.stop_loss is not None
-    assert sig.take_profit is not None
+    assert sig.take_profit is None  # la salida la maneja el trailing stop
     assert sig.confidence > 0
 
 
@@ -349,3 +350,46 @@ async def test_no_duplicate_signals(
             f"Duplicate consecutive signal direction {curr_dir.value} "
             f"at index {idx}"
         )
+
+
+@pytest.mark.asyncio
+async def test_downtrend_in_spot_emits_close_not_short(bus: EventBus, capture: SignalCapture) -> None:
+    """Spot (sin shorts): la senal bajista es CLOSE, nunca SHORT."""
+    strat = SwingStrategy(
+        name="spot_swing", symbols=["BTC/USDT"], event_bus=bus,
+        params={"min_candles": _TEST_MIN_CANDLES, "min_confidence": 0.25, "fast_ma": 10, "slow_ma": 30},
+    )
+    await strat.initialize()
+    for candle in _generate_reversal_down_candles("BTC/USDT", count=100):
+        await strat.on_candle(candle)
+    directions = {s.direction for s in capture.signals}
+    assert SignalDirection.SHORT not in directions
+    assert SignalDirection.CLOSE in directions
+
+
+@pytest.mark.asyncio
+async def test_short_signal_has_stop_above_entry(strategy: SwingStrategy, capture: SignalCapture) -> None:
+    for candle in _generate_reversal_down_candles("BTC/USDT", count=100):
+        await strategy.on_candle(candle)
+    shorts = [s for s in capture.signals if s.direction == SignalDirection.SHORT]
+    assert shorts
+    for sig in shorts:
+        assert sig.stop_loss > Decimal(str(sig.metadata["entry_price"]))
+
+
+@pytest.mark.asyncio
+async def test_preload_history_makes_strategy_ready_without_waiting(bus: EventBus, capture: SignalCapture) -> None:
+    """Con historial precargado, la primera vela en vivo ya se evalua."""
+    strat = SwingStrategy(
+        name="pre", symbols=["BTC/USDT"], event_bus=bus,
+        params={"min_candles": 50, "min_confidence": 0.25, "fast_ma": 10, "slow_ma": 30, "allow_short": True},
+    )
+    await strat.initialize()
+    candles = _generate_reversal_down_candles("BTC/USDT", count=100)
+    rows = [[c.timestamp, c.open, c.high, c.low, c.close, c.volume] for c in candles[:-1]]
+    loaded = strat.preload_history("BTC/USDT", rows)
+    assert loaded == min(99, strat.history_size)
+    assert capture.signals == []  # precargar no genera senales
+    await strat.on_candle(candles[-1])
+    assert len(strat._candles["BTC/USDT"]) == min(100, strat.history_size)
+    assert strat.preload_history("ETH/USDT", rows) == 0  # simbolo ajeno

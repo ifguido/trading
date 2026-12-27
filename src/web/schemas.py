@@ -31,6 +31,7 @@ class BotStatusResponse(BaseModel):
     state: str = "IDLE"
     uptime_seconds: float = 0.0
     error: str | None = None
+    health: dict | None = None  # Estado operativo: errores, circuit breaker, cierres pendientes
 
 
 class PortfolioResponse(BaseModel):

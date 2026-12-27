@@ -30,6 +30,10 @@
     </nav>
 
     <main class="max-w-4xl mx-auto px-4 py-6">
+        <!-- Health -->
+        <div id="health-banner" class="hidden mb-4 rounded-lg border px-4 py-3 text-sm"></div>
+        <div class="flex flex-wrap gap-2 mb-4 text-xs" id="health-badges"></div>
+
         <!-- Metrics -->
         <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
             <div class="bg-gray-900 border border-gray-800 rounded-lg p-4">
@@ -92,6 +96,12 @@
             </div>
         </div>
 
+        <!-- Alerts -->
+        <div class="bg-gray-900 border border-gray-800 rounded-lg p-4 mb-6">
+            <h2 class="text-sm font-semibold text-gray-400 mb-3">Alertas recientes</h2>
+            <ul id="alerts-list" class="space-y-2 text-sm"><li class="text-gray-500">Sin alertas</li></ul>
+        </div>
+
         <p class="text-center text-gray-600 text-xs mt-8">
             Powered by <a href="https://github.com" class="text-brand-500 hover:underline">CryptoTrader</a> — auto-refreshes every 60s
         </p>
@@ -126,7 +136,45 @@
                     uptime.textContent = h > 0 ? h + 'h ' + m + 'm' : m + 'm';
                 }
 
+                // Health
+                const h = status.health || {};
+                const esc = (t) => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+                const badges = document.getElementById('health-badges');
+                if (badges) {
+                    const items = [];
+                    if (h.market) items.push(`<span class="px-2 py-1 rounded bg-gray-800 text-gray-300">${esc(h.mode)} · ${esc(h.market)}${h.market === 'futures' ? ' · ' + esc(h.leverage) + 'x' : ''}${h.allow_short ? ' · long/short' : ' · solo long'}</span>`);
+                    if (h.failed_orders_24h != null) items.push(`<span class="px-2 py-1 rounded ${h.failed_orders_24h ? 'bg-red-900/60 text-red-200' : 'bg-gray-800 text-gray-300'}">Órdenes fallidas 24h: ${esc(h.failed_orders_24h)}</span>`);
+                    if (h.fills_24h != null) items.push(`<span class="px-2 py-1 rounded bg-gray-800 text-gray-300">Operaciones 24h: ${esc(h.fills_24h)}</span>`);
+                    if (h.reconciler && h.reconciler.last_sync_age_s != null) items.push(`<span class="px-2 py-1 rounded ${h.reconciler.last_sync_age_s > 300 ? 'bg-yellow-900/60 text-yellow-200' : 'bg-gray-800 text-gray-300'}">Sync Binance hace ${Math.round(h.reconciler.last_sync_age_s)}s</span>`);
+                    badges.innerHTML = items.join('');
+                }
+                const banner = document.getElementById('health-banner');
+                if (banner) {
+                    const msgs = [];
+                    if (status.state === 'ERROR' && status.error) msgs.push('El bot se detuvo por un error: ' + esc(status.error));
+                    if (h.circuit_breaker && h.circuit_breaker.tripped) msgs.push('Circuit breaker activado: ' + esc(h.circuit_breaker.reason) + ' — no abre posiciones nuevas.');
+                    const pend = h.pending_closes ? Object.entries(h.pending_closes) : [];
+                    if (pend.length) msgs.push('Cierres pendientes (reintentando): ' + pend.map(([s, p]) => esc(s) + ' (' + esc(p.attempts) + ' intentos)').join(', '));
+                    if (msgs.length) {
+                        banner.className = 'mb-4 rounded-lg border px-4 py-3 text-sm border-red-800 bg-red-950/60 text-red-200';
+                        banner.innerHTML = msgs.join('<br>');
+                    } else {
+                        banner.className = 'hidden';
+                    }
+                }
+                const alertsList = document.getElementById('alerts-list');
+                if (alertsList) {
+                    const alerts = h.alerts || [];
+                    alertsList.innerHTML = alerts.length ? alerts.map(a => `
+                        <li class="border-l-2 pl-2 ${a.severity === 'error' || a.severity === 'critical' ? 'border-red-500' : a.severity === 'warning' ? 'border-yellow-500' : 'border-gray-600'}">
+                            <span class="text-gray-500 text-xs">${new Date(a.ts * 1000).toLocaleString()}</span>
+                            <span class="font-medium">${esc(a.title)}</span>${a.symbol ? ' <span class="text-gray-400">' + esc(a.symbol) + '</span>' : ''}
+                            <div class="text-gray-400 text-xs break-words">${esc(a.message)}</div>
+                        </li>`).join('') : '<li class="text-gray-500">Sin alertas</li>';
+                }
+
                 // Portfolio
+                const fmtPrice = (v) => { const n = parseFloat(v); return n >= 100 ? n.toFixed(2) : n.toPrecision(5); };
                 const fmt = (v) => '$' + parseFloat(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
                 const pnlClass = (v) => v >= 0 ? 'pnl-positive' : 'pnl-negative';
                 const eq = document.getElementById('metric-equity');
@@ -145,9 +193,9 @@
                         pbody.innerHTML = portfolio.positions.map(p => `
                             <tr class="border-b border-gray-800/50">
                                 <td class="py-2 px-2">${p.symbol}</td>
-                                <td class="py-2 px-2 ${p.side==='buy'?'text-green-400':'text-red-400'}">${p.side.toUpperCase()}</td>
-                                <td class="py-2 px-2 text-right">${parseFloat(p.entry_price).toFixed(2)}</td>
-                                <td class="py-2 px-2 text-right">${parseFloat(p.current_price).toFixed(2)}</td>
+                                <td class="py-2 px-2 ${p.side==='buy'?'text-green-400':'text-red-400'}">${p.side==='buy'?'LONG':'SHORT'}</td>
+                                <td class="py-2 px-2 text-right">${fmtPrice(p.entry_price)}</td>
+                                <td class="py-2 px-2 text-right">${fmtPrice(p.current_price)}</td>
                                 <td class="py-2 px-2 text-right ${p.unrealized_pnl>=0?'pnl-positive':'pnl-negative'}">${parseFloat(p.unrealized_pnl).toFixed(2)}</td>
                             </tr>
                         `).join('');
@@ -165,8 +213,8 @@
                                 <td class="py-1 px-1">${t.symbol}</td>
                                 <td class="py-1 px-1 ${t.side==='buy'?'text-green-400':'text-red-400'}">${t.side.toUpperCase()}</td>
                                 <td class="py-1 px-1 text-right">${t.quantity.toFixed(4)}</td>
-                                <td class="py-1 px-1 text-right">${t.price.toFixed(2)}</td>
-                                <td class="py-1 px-1 text-right text-gray-500">${new Date(t.executed_at).toLocaleTimeString()}</td>
+                                <td class="py-1 px-1 text-right">${fmtPrice(t.price)}</td>
+                                <td class="py-1 px-1 text-right text-gray-500">${new Date(t.executed_at + (t.executed_at.endsWith('Z') ? '' : 'Z')).toLocaleString()}</td>
                             </tr>
                         `).join('');
                     } else {

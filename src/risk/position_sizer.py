@@ -67,6 +67,7 @@ class PositionSizer:
         win_rate: Decimal | None = None,
         payoff_ratio: Decimal | None = None,
         symbol: str | None = None,
+        leverage: int = 1,
     ) -> Decimal:
         """Calcula y retorna el tamano de posicion en unidades del activo base.
 
@@ -119,7 +120,8 @@ class PositionSizer:
 
         # Imponer limite maximo por posicion (como fraccion del capital total)
         max_pct = self._pair_overrides.get(symbol, self._max_position_pct) if symbol else self._max_position_pct
-        max_qty = (equity * max_pct) / entry_price
+        # En futuros max_pct es el margen por posicion: el nocional puede ser margen x apalancamiento.
+        max_qty = (equity * max_pct * Decimal(max(leverage, 1))) / entry_price
         qty = min(qty, max_qty)
 
         # Redondear hacia abajo a 8 decimales y aplicar filtro de tamano minimo

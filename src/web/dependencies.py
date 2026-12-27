@@ -12,17 +12,15 @@ from .event_bridge import EventBridge
 _engine_manager: EngineManager | None = None
 _event_bridge: EventBridge | None = None
 
-# Available trading pairs for the UI
+# Pares que se pueden elegir en /setup (los 20 de la whitelist de la API key)
 AVAILABLE_PAIRS = [
-    "BTC/USDC",
-    "ETH/USDC",
-    "SOL/USDC",
-    "BNB/USDC",
-    "XRP/USDC",
-    "ADA/USDC",
-    "AVAX/USDC",
-    "DOGE/USDC",
+    "BTC/USDC", "ETH/USDC", "SOL/USDC", "BNB/USDC", "XRP/USDC",
+    "ADA/USDC", "AVAX/USDC", "DOGE/USDC", "LINK/USDC", "DOT/USDC",
+    "LTC/USDC", "TRX/USDC", "ATOM/USDC", "NEAR/USDC", "SUI/USDC",
+    "APT/USDC", "ARB/USDC", "OP/USDC", "INJ/USDC", "TIA/USDC",
 ]
+# Sin perpetuo USDC en Binance: en modo futuros el bot los ignora
+NO_FUTURES_PAIRS = {"DOT/USDC", "ATOM/USDC", "APT/USDC", "OP/USDC", "INJ/USDC"}
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 

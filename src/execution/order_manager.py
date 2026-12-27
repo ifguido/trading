@@ -17,7 +17,7 @@ from enum import Enum
 from typing import Any
 
 from src.core.event_bus import EventBus
-from src.core.events import FillEvent, OrderEvent, Side, OrderType
+from src.core.events import FillEvent, OrderEvent, OrderFailedEvent, Side, OrderType
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +208,11 @@ class OrderManager:
             self._handle_order_event,
             name="OrderManager.order",
         )
+        self._event_bus.subscribe(
+            OrderFailedEvent,
+            self._handle_failed_event,
+            name="OrderManager.failed",
+        )
 
         # Iniciar tarea de sincronizacion periodica con el exchange
         self._sync_task = asyncio.create_task(
@@ -239,6 +244,7 @@ class OrderManager:
         # Desuscribirse de todos los eventos
         self._event_bus.unsubscribe(FillEvent, self._handle_fill_event)
         self._event_bus.unsubscribe(OrderEvent, self._handle_order_event)
+        self._event_bus.unsubscribe(OrderFailedEvent, self._handle_failed_event)
 
         logger.info("OrderManager stopped")
 
@@ -563,10 +569,8 @@ class OrderManager:
         """
         order = self._orders.get(event.client_order_id)
         if order is None:
-            logger.warning(
-                "Received FillEvent for untracked order %s",
-                event.client_order_id,
-            )
+            # Fills sinteticos (reconciliacion, stops simulados) no pasan por OrderEvent.
+            logger.debug("Received FillEvent for untracked order %s", event.client_order_id)
             return
 
         async with self._lock:
@@ -578,10 +582,13 @@ class OrderManager:
             order.exchange_order_id = event.exchange_order_id or order.exchange_order_id
 
             # Determinar si la orden esta completamente o parcialmente ejecutada
-            if order.filled_quantity >= order.quantity:
-                order.status = OrderStatus.FILLED  # Totalmente ejecutada
+            # El ejecutor publica un unico FillEvent por orden de mercado completada
+            # (la cantidad puede ser menor por comisiones en moneda base): queda FILLED.
+            # Asi la sincronizacion nunca vuelve a publicar un fill duplicado.
+            if order.order_type == OrderType.MARKET or order.filled_quantity >= order.quantity:
+                order.status = OrderStatus.FILLED
             else:
-                order.status = OrderStatus.PARTIALLY_FILLED  # Parcialmente ejecutada
+                order.status = OrderStatus.PARTIALLY_FILLED
 
             order.updated_at = int(time.time() * 1000)
 
@@ -594,6 +601,15 @@ class OrderManager:
         )
 
     # -- Sincronizacion Periodica --------------------------------------------
+
+    async def _handle_failed_event(self, event: OrderFailedEvent) -> None:
+        """Una orden que el exchange rechazo queda REJECTED (no queda 'pendiente' para siempre)."""
+        order = self._orders.get(event.client_order_id)
+        if order is None:
+            return
+        async with self._lock:
+            order.status = OrderStatus.REJECTED
+            order.updated_at = int(time.time() * 1000)
 
     async def _sync_loop(self) -> None:
         """Bucle de sincronizacion periodica de ordenes abiertas con el exchange.

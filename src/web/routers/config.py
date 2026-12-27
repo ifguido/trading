@@ -93,8 +93,9 @@ async def update_config(payload: ConfigPayload) -> dict:
                 else:
                     new_pairs.append({
                         "symbol": symbol,
-                        "timeframes": ["1m", "5m", "15m", "1h"],
+                        "timeframes": ["1m", "5m"],
                         "strategy": "swing",
+                        "min_confidence": 0.2,
                     })
             raw["pairs"] = new_pairs
 

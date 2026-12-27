@@ -1,9 +1,13 @@
 """Trailing stop manager.
 
-Monitors open positions via TickEvents and adjusts the stop-loss upward
-(for longs) or downward (for shorts) as the price moves in favor.
-When the price retraces by the trailing percentage from the peak,
-it emits a CLOSE SignalEvent to exit the position.
+Sigue el precio de cada posicion abierta: sube el stop para los longs (baja
+para los shorts) a medida que el precio se mueve a favor. Cuando el precio
+retrocede el porcentaje configurado desde el pico, emite una senal CLOSE.
+
+Importante: la posicion NO se deja de vigilar al emitir el CLOSE. Solo se
+deja de seguir cuando el portfolio confirma que la posicion se cerro (lo
+decide el engine al procesar fills / el reconciliador). Antes, si la venta
+fallaba, el bot se olvidaba de la posicion y quedaba sin proteccion.
 """
 
 from __future__ import annotations
@@ -20,25 +24,18 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class TrailingState:
-    """Tracks the peak price and trailing stop level for one position."""
+    """Pico de precio y nivel de trailing stop de una posicion."""
     symbol: str
-    side: str  # "buy" or "sell"
+    side: str  # "buy" (long) o "sell" (short)
     entry_price: Decimal
-    peak_price: Decimal  # highest price since entry (for longs)
-    trailing_stop: Decimal  # current stop level
-    trailing_pct: Decimal  # trailing distance as fraction (e.g. 0.03 = 3%)
+    peak_price: Decimal  # mejor precio desde la entrada (max para longs, min para shorts)
+    trailing_stop: Decimal  # nivel de stop actual
+    trailing_pct: Decimal  # distancia como fraccion (0.03 = 3%)
+    closing: bool = False  # ya se pidio el cierre; esperando confirmacion
 
 
 class TrailingStopManager:
-    """Manages trailing stops for all open positions.
-
-    Parameters
-    ----------
-    event_bus : EventBus
-        For subscribing to ticks and publishing close signals.
-    trailing_pct : Decimal
-        Trailing distance as a fraction (e.g. 0.03 = 3%).
-    """
+    """Gestiona los trailing stops de todas las posiciones abiertas."""
 
     def __init__(
         self,
@@ -54,8 +51,11 @@ class TrailingStopManager:
         self._bus.subscribe(TickEvent, self._on_tick, name="TrailingStop.tick")
 
     def track(self, symbol: str, side: str, entry_price: Decimal) -> None:
-        """Start tracking a new position with trailing stop."""
+        """Empieza a seguir una posicion. Si ya se sigue en el mismo lado, no la reinicia."""
         side = side.lower()  # normalizar: "BUY"/"SELL" -> "buy"/"sell"
+        existing = self._positions.get(symbol)
+        if existing is not None and existing.side == side:
+            return
         pct = self._pair_overrides.get(symbol, self._trailing_pct)
         if side == "buy":
             stop = entry_price * (Decimal(1) - pct)
@@ -71,62 +71,59 @@ class TrailingStopManager:
             trailing_pct=pct,
         )
         logger.info(
-            "Trailing stop started for %s: entry=%s stop=%s (%.1f%%)",
-            symbol, entry_price, stop, float(self._trailing_pct * 100),
+            "Trailing stop started for %s (%s): entry=%s stop=%s (%.1f%%)",
+            symbol, "long" if side == "buy" else "short", entry_price, stop, float(pct * 100),
         )
 
     def untrack(self, symbol: str) -> None:
-        """Stop tracking a position."""
-        if symbol in self._positions:
-            del self._positions[symbol]
+        """Deja de seguir una posicion (ya cerrada)."""
+        if self._positions.pop(symbol, None) is not None:
+            logger.info("Trailing stop removed for %s", symbol)
+
+    def is_tracking(self, symbol: str) -> bool:
+        return symbol in self._positions
+
+    @property
+    def states(self) -> dict[str, TrailingState]:
+        return dict(self._positions)
 
     async def _on_tick(self, event: TickEvent) -> None:
-        """Update trailing stop on each tick."""
+        """Actualiza el trailing stop en cada tick."""
         state = self._positions.get(event.symbol)
-        if state is None:
+        if state is None or state.closing:
             return
 
         price = event.last
+        if price <= 0:
+            return
 
         if state.side == "buy":
-            # Long position: trail upward
+            # Long: el stop sube con el precio
             if price > state.peak_price:
                 state.peak_price = price
                 state.trailing_stop = price * (Decimal(1) - state.trailing_pct)
-                logger.debug(
-                    "Trailing stop updated %s: peak=%s stop=%s",
-                    state.symbol, price, state.trailing_stop,
-                )
-
-            # Check if stop hit
-            if price <= state.trailing_stop:
-                logger.info(
-                    "TRAILING STOP HIT %s: price=%s stop=%s peak=%s (%.1f%% from peak)",
-                    state.symbol, price, state.trailing_stop, state.peak_price,
-                    float((state.peak_price - price) / state.peak_price * 100),
-                )
-                await self._close_position(state)
-
+            hit = price <= state.trailing_stop
         else:
-            # Short position: trail downward
+            # Short: el stop baja con el precio
             if price < state.peak_price:
                 state.peak_price = price
                 state.trailing_stop = price * (Decimal(1) + state.trailing_pct)
+            hit = price >= state.trailing_stop
 
-            if price >= state.trailing_stop:
-                logger.info(
-                    "TRAILING STOP HIT %s (short): price=%s stop=%s",
-                    state.symbol, price, state.trailing_stop,
-                )
-                await self._close_position(state)
+        if hit:
+            logger.info(
+                "TRAILING STOP HIT %s (%s): price=%s stop=%s peak=%s",
+                state.symbol, "long" if state.side == "buy" else "short",
+                price, state.trailing_stop, state.peak_price,
+            )
+            await self._close_position(state)
 
     async def _close_position(self, state: TrailingState) -> None:
-        """Emit a CLOSE signal for the position."""
-        signal = SignalEvent(
+        """Emite el CLOSE. El reintento si falla lo maneja el RiskManager."""
+        state.closing = True
+        await self._bus.publish(SignalEvent(
             symbol=state.symbol,
             direction=SignalDirection.CLOSE,
             strategy_name="trailing_stop",
             confidence=1.0,
-        )
-        self.untrack(state.symbol)
-        await self._bus.publish(signal)
+        ))

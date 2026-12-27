@@ -19,6 +19,7 @@ from src.core.config_loader import ExchangeConfig, PairConfig
 from src.core.event_bus import EventBus
 from src.core.events import OrderBookEvent, TickEvent
 from src.core.exceptions import ExchangeError
+from src.core.markets import exchange_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +80,14 @@ class BinanceWebSocketFeed:
         exchange_config: ExchangeConfig,
         pairs: list[PairConfig],
         order_book_depth: int = _ORDER_BOOK_DEPTH,
+        market: str = "spot",
     ) -> None:
         self._event_bus = event_bus  # Bus de eventos central para publicar datos
         self._exchange_config = exchange_config  # Configuracion del exchange
         self._pairs = pairs  # Configuraciones de pares de trading
         self._symbols = [p.symbol for p in pairs]  # Lista de simbolos extraidos de los pares
         self._order_book_depth = order_book_depth  # Profundidad del libro de ordenes
+        self._market = market  # "spot" o "futures": de donde se leen los precios
 
         self._exchange: ccxtpro.binance | None = None  # Instancia del cliente CCXT Pro
         self._tasks: list[asyncio.Task] = []  # Tareas asyncio de suscripcion activas
@@ -169,19 +172,10 @@ class BinanceWebSocketFeed:
         ccxtpro.binance
             Instancia configurada del cliente Binance de CCXT Pro.
         """
-        config: dict[str, Any] = {
-            "apiKey": self._exchange_config.api_key or None,
-            "secret": self._exchange_config.api_secret or None,
-            "enableRateLimit": self._exchange_config.rate_limit,
-            "options": {
-                **self._exchange_config.options,
-                "defaultType": "spot",
-            },
-        }
-        if self._exchange_config.sandbox:
-            config["sandbox"] = True
+        from src.core.markets import make_exchange
 
-        exchange = ccxtpro.binance(config)
+        # Datos publicos: no hace falta autenticar el WebSocket.
+        exchange = make_exchange(self._exchange_config, self._market, pro=True, authenticated=False)
         logger.debug("Created CCXT Pro Binance exchange (sandbox=%s)", self._exchange_config.sandbox)
         return exchange
 
@@ -202,7 +196,7 @@ class BinanceWebSocketFeed:
 
         while self._running:
             try:
-                ticker = await self._exchange.watch_ticker(symbol)
+                ticker = await self._exchange.watch_ticker(exchange_symbol(symbol, self._market))
                 delay = _INITIAL_RECONNECT_DELAY  # Reiniciar retraso tras exito
 
                 # Construir evento de tick con los datos recibidos del WebSocket
@@ -246,7 +240,9 @@ class BinanceWebSocketFeed:
 
         while self._running:
             try:
-                ob = await self._exchange.watch_order_book(symbol, self._order_book_depth)
+                ob = await self._exchange.watch_order_book(
+                    exchange_symbol(symbol, self._market), self._order_book_depth,
+                )
                 delay = _INITIAL_RECONNECT_DELAY  # Reiniciar retraso tras exito
 
                 # Convertir ofertas de compra (bids) a tuplas de Decimal (precio, cantidad)
