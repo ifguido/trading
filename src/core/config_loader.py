@@ -218,6 +218,23 @@ class LoggingConfig(BaseModel):
     json_format: bool = True     # Formato JSON para logs estructurados
 
 
+class TrendConfig(BaseModel):
+    """Estrategia de tendencia diaria (pares con ``strategy: trend``). Ver src/strategy/trend."""
+
+    entry_days: int = 20            # compra al superar el maximo de N dias
+    exit_days: int = 10             # vende al caer debajo del minimo de N dias
+    momentum_days: int = 20         # ranking: suba en N dias
+    top_k: int = 5                  # cuantas monedas tener como maximo
+    emergency_stop_pct: Decimal = Decimal("0.30")  # stop en el exchange, por si el bot se cae
+    run_after_seconds: int = 60     # evaluar N segundos despues del cierre diario (00:00 UTC)
+    history_days: int = 365         # velas diarias a pedir (el estado depende del camino)
+
+    @field_validator("emergency_stop_pct", mode="before")
+    @classmethod
+    def coerce_decimal(cls, v: Any) -> Any:
+        return Decimal(str(v)) if isinstance(v, (int, float)) else v
+
+
 class AppConfig(BaseModel):
     """Configuracion raiz de la aplicacion.
 
@@ -240,6 +257,7 @@ class AppConfig(BaseModel):
     pairs: list[PairConfig] = Field(default_factory=list)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
+    trend: TrendConfig = Field(default_factory=TrendConfig)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

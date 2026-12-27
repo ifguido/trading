@@ -23,7 +23,7 @@ from decimal import Decimal
 from typing import Any
 
 from src.core.event_bus import EventBus
-from src.core.events import FillEvent, OrderEvent, OrderType, Side, TickEvent
+from src.core.events import FillEvent, OrderEvent, OrderFailedEvent, OrderType, Side, TickEvent
 from src.data.data_store import DataStore
 
 logger = logging.getLogger(__name__)
@@ -193,6 +193,15 @@ class PaperOrderExecutor:
 
         # Determinar el precio de ejecucion simulado
         fill_price = self._determine_fill_price(event)
+        if fill_price <= 0:
+            # Sin precio de mercado no se inventa uno (antes usaba el stop-loss,
+            # que puede estar muy lejos del precio real): se rechaza como el exchange.
+            await self._event_bus.publish(OrderFailedEvent(
+                symbol=event.symbol, side=event.side, quantity=event.quantity,
+                reduce_only=event.reduce_only, reason="paper: no market price yet",
+                client_order_id=event.client_order_id, strategy_name=event.strategy_name,
+            ))
+            return
         # Calcular la comision basada en precio y cantidad
         fee = self._calculate_fee(fill_price, event.quantity)
         # Generar un ID unico con prefijo "paper-" para identificacion
@@ -261,8 +270,7 @@ class PaperOrderExecutor:
         Orden de prioridad:
         1. Precio del ultimo tick desde el DataStore (campo ``last``).
         2. El propio precio de la orden (para ordenes limite).
-        3. El precio de ``stop_loss`` de la orden (como estimacion aproximada).
-        4. Respaldo a ``Decimal(0)`` (no deberia ocurrir en la practica).
+        3. Sin precio: ``Decimal(0)`` y la orden se rechaza.
 
         Parametros
         ----------
@@ -283,15 +291,8 @@ class PaperOrderExecutor:
         if event.price is not None and event.price > 0:
             return event.price
 
-        # Prioridad 3: Usar el precio de stop-loss como estimacion
-        if event.stop_loss is not None and event.stop_loss > 0:
-            return event.stop_loss
-
-        # Respaldo: no hay precio disponible
-        logger.warning(
-            "[PAPER] No price available for %s; using Decimal(0)",
-            event.symbol,
-        )
+        # Sin precio disponible: la orden se rechaza
+        logger.warning("[PAPER] No market price for %s yet; order rejected", event.symbol)
         return Decimal(0)
 
     def _calculate_fee(self, price: Decimal, quantity: Decimal) -> Decimal:

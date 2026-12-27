@@ -715,7 +715,12 @@ class Engine:
         }
         if self.config.ai.enabled and self.config.ai.config:
             swing_params["ai_weight"] = self.config.ai.config.get("ai_weight", 1.5)
-        strategy_params: dict[str, dict[str, Any]] = {"swing": swing_params}
+        trend_params: dict[str, Any] = {
+            **self.config.trend.model_dump(),
+            "exchange_config": self.config.exchange,
+            "market": self.config.trading.market,
+        }
+        strategy_params: dict[str, dict[str, Any]] = {"swing": swing_params, "trend": trend_params}
 
         # Crear el gestor de estrategias con todos los componentes necesarios
         self._strategy_manager = StrategyManager(

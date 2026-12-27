@@ -17,6 +17,7 @@ from src.core.exceptions import ConfigError, StrategyError
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.scalping.scalp_strategy import ScalpStrategy
 from src.strategy.swing.swing_strategy import SwingStrategy
+from src.strategy.trend.trend_strategy import TrendStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ _STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
     "swing": SwingStrategy,
     "scalp": ScalpStrategy,
     "scalping": ScalpStrategy,  # Alias alternativo para scalp
+    "trend": TrendStrategy,     # Tendencia diaria (Donchian, solo largo, top K)
 }
 
 

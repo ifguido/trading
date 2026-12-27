@@ -57,6 +57,8 @@ class TrailingStopManager:
         if existing is not None and existing.side == side:
             return
         pct = self._pair_overrides.get(symbol, self._trailing_pct)
+        if pct <= 0:
+            return  # trailing_pct 0 = trailing apagado (la estrategia maneja las salidas)
         if side == "buy":
             stop = entry_price * (Decimal(1) - pct)
         else:

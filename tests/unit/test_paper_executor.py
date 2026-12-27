@@ -10,6 +10,7 @@ from src.core.event_bus import EventBus
 from src.core.events import (
     FillEvent,
     OrderEvent,
+    OrderFailedEvent,
     OrderType,
     Side,
     TickEvent,
@@ -113,19 +114,24 @@ async def test_fill_event_has_correct_price_from_order():
 
 
 @pytest.mark.asyncio
-async def test_fill_event_uses_stop_loss_as_fallback_price():
-    """When there is no tick and no order price, the fill should use
-    the stop_loss price as a last resort."""
+async def test_order_without_market_price_is_rejected():
+    """Without a tick and without an order price there is no fill: the order
+    fails (it used to fill at the stop-loss price, which can be far away)."""
     bus = EventBus()
     ds = _make_data_store(bus)
     executor = PaperOrderExecutor(event_bus=bus, data_store=ds)
 
     fills: list[FillEvent] = []
+    failures: list[OrderFailedEvent] = []
 
     async def capture_fill(event: FillEvent) -> None:
         fills.append(event)
 
+    async def capture_failure(event: OrderFailedEvent) -> None:
+        failures.append(event)
+
     bus.subscribe(FillEvent, capture_fill, name="test_fill_capture")
+    bus.subscribe(OrderFailedEvent, capture_failure, name="test_failure_capture")
     await executor.start()
 
     order = _make_order_event(
@@ -135,8 +141,9 @@ async def test_fill_event_uses_stop_loss_as_fallback_price():
     )
     await bus.publish(order)
 
-    assert len(fills) == 1
-    assert fills[0].price == Decimal("48000")
+    assert fills == []
+    assert len(failures) == 1 and failures[0].symbol == "BTC/USDT"
+    assert executor.orders == []
 
     await executor.stop()
 

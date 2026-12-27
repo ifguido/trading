@@ -13,3 +13,17 @@ services:
     env_file:
       - .env
     restart: unless-stopped
+
+  # Estrategia de tendencia diaria en simulado (config/settings.trend.yaml).
+  # Carpetas propias en trend/ (config, data, .env sin claves de Binance).
+  # Solo escucha en el servidor: para verla desde afuera hay que publicar el puerto.
+  cryptotrader-trend:
+    build: .
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - ./trend/data:/app/data
+      - ./trend/config:/app/config
+    env_file:
+      - ./trend/.env
+    restart: unless-stopped

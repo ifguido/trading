@@ -1,0 +1,66 @@
+# Instancia de tendencia diaria (spot, solo largo, concentrada). Ver src/strategy/trend
+# y scripts/research_trend.py. En el servidor se copia como trend/config/settings.yaml
+# y corre en el contenedor cryptotrader-trend (puerto 8081).
+exchange:
+  name: binance
+  mode: paper            # paper = simulado con precios reales | live = plata real
+  sandbox: false
+  rate_limit: true
+  options: {}
+
+trading:
+  market: spot           # sin apalancamiento: en futuros los largos pagan funding y se liquidan
+  leverage: 1
+  allow_short: false     # los cortos perdieron plata en todas las variantes (2020-2026)
+  paper_equity: 107      # capital simulado (igual al real)
+  sentiment_vote: false
+
+# La estrategia elige cada dia entre estas 15 (las mismas de la investigacion).
+pairs:
+- {symbol: BTC/USDC, timeframes: [1m], strategy: trend}
+- {symbol: ETH/USDC, timeframes: [1m], strategy: trend}
+- {symbol: SOL/USDC, timeframes: [1m], strategy: trend}
+- {symbol: BNB/USDC, timeframes: [1m], strategy: trend}
+- {symbol: XRP/USDC, timeframes: [1m], strategy: trend}
+- {symbol: ADA/USDC, timeframes: [1m], strategy: trend}
+- {symbol: AVAX/USDC, timeframes: [1m], strategy: trend}
+- {symbol: DOGE/USDC, timeframes: [1m], strategy: trend}
+- {symbol: LINK/USDC, timeframes: [1m], strategy: trend}
+- {symbol: LTC/USDC, timeframes: [1m], strategy: trend}
+- {symbol: TRX/USDC, timeframes: [1m], strategy: trend}
+- {symbol: NEAR/USDC, timeframes: [1m], strategy: trend}
+- {symbol: SUI/USDC, timeframes: [1m], strategy: trend}
+- {symbol: ARB/USDC, timeframes: [1m], strategy: trend}
+- {symbol: TIA/USDC, timeframes: [1m], strategy: trend}
+
+trend:
+  entry_days: 20            # compra cuando el cierre supera el maximo de 20 dias
+  exit_days: 10             # vende cuando el cierre cae debajo del minimo de 10 dias
+  momentum_days: 20         # de las que estan en tendencia, las que mas subieron en 20 dias
+  top_k: 5                  # como maximo 5 monedas (concentrado = mas riesgo y mas retorno)
+  emergency_stop_pct: 0.30  # stop en Binance a -30%, por si el bot se cae en una caida
+
+risk:
+  max_position_pct: 0.19        # ~1/5 del capital por moneda (deja margen para comisiones)
+  max_total_exposure_pct: 1.0   # sin apalancamiento
+  max_concurrent_positions: 5
+  risk_per_trade_pct: 1.0       # el tamano lo fija max_position_pct (partes iguales)
+  stop_loss_pct: 0.30
+  trailing_pct: 0               # apagado: la salida es la regla diaria
+  max_daily_loss_pct: 0.30      # red de seguridad ante un error, no un limite de la estrategia
+  max_drawdown_pct: 0.75        # la investigacion tuvo caidas de hasta 68%
+  mandatory_stop_loss: true
+  flip_on_opposite: false
+
+ai:
+  enabled: false
+
+telegram:
+  enabled: false
+
+storage:
+  url: ${DATABASE_URL}
+
+logging:
+  level: INFO
+  json_format: true
